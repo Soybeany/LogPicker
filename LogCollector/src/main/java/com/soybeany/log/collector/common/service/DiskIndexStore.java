@@ -161,13 +161,13 @@ public class DiskIndexStore {
 
     public Long timeFirstKey() {
         Long deltaKey = timeDelta.isEmpty() ? null : timeDelta.firstKey();
-        Long diskKey = null != meta && meta.timeCount > 0 ? readTimeKeyAt(0) : null;
+        Long diskKey = null != meta && meta.timeCount > 0 ? readFromDisk(() -> readTimeKeyAt(0)) : null;
         return minOf(deltaKey, diskKey);
     }
 
     public Long timeLastKey() {
         Long deltaKey = timeDelta.isEmpty() ? null : timeDelta.lastKey();
-        Long diskKey = null != meta && meta.timeCount > 0 ? readTimeKeyAt(meta.timeCount - 1) : null;
+        Long diskKey = null != meta && meta.timeCount > 0 ? readFromDisk(() -> readTimeKeyAt(meta.timeCount - 1)) : null;
         return maxOf(deltaKey, diskKey);
     }
 
@@ -176,7 +176,7 @@ public class DiskIndexStore {
      */
     public Long timeCeiling(long time) {
         Map.Entry<Long, Long> deltaEntry = timeDelta.ceilingEntry(time);
-        long[] disk = null != meta && meta.timeCount > 0 ? diskTimeCeiling(time) : null;
+        long[] disk = null != meta && meta.timeCount > 0 ? readFromDisk(() -> diskTimeCeiling(time)) : null;
         if (null == disk) {
             return null != deltaEntry ? deltaEntry.getValue() : null;
         }
@@ -188,45 +188,42 @@ public class DiskIndexStore {
     }
 
     public boolean containUid(String uid) {
-        return uidDelta.containsKey(uid) || (null != meta && meta.uidCount > 0 && findUidIndex(uid) >= 0);
+        if (uidDelta.containsKey(uid)) {
+            return true;
+        }
+        return null != meta && meta.uidCount > 0 && readFromDisk(() -> findUidIndex(uid)) >= 0;
     }
 
     /**
-     * @return uid对应的范围列表，不存在时返回null
+     * @return uid对应的范围列表(磁盘与增量合并)，不存在时返回null
      */
     public LinkedList<FileRange> getUidRanges(String uid) {
+        LinkedList<FileRange> result = new LinkedList<>();
+        // 磁盘部分(可能已被并发flush推进代际，读取失败会自动重读meta重试)
+        if (null != meta && meta.uidCount > 0) {
+            LinkedList<FileRange> diskRanges = readFromDisk(() -> {
+                int index = findUidIndex(uid);
+                return index < 0 ? null : readUidRangesAt(index);
+            });
+            if (null != diskRanges) {
+                result.addAll(diskRanges);
+            }
+        }
+        // 增量部分(flush后为空)
         LinkedList<FileRange> deltaRanges = uidDelta.get(uid);
         if (null != deltaRanges) {
-            return new LinkedList<>(deltaRanges);
+            result.addAll(deltaRanges);
         }
-        if (null == meta || meta.uidCount <= 0) {
-            return null;
-        }
-        int index = findUidIndex(uid);
-        if (index < 0) {
-            return null;
-        }
-        return readUidRangesAt(index);
+        return result.isEmpty() ? null : result;
     }
 
     public void forEachTag(String tagKey, BiConsumer<String, Set<String>> consumer) {
         // 磁盘部分：定位到首个key>=tagKey的记录，顺序扫描同key记录
         if (null != meta && meta.tagCount > 0) {
-            int index = findTagStartIndex(tagKey);
-            long offset = readTagOffsetAt(index);
-            try (RandomAccessFile raf = new RandomAccessFile(tagFile(meta.gen), "r")) {
-                raf.seek(offset);
-                for (int i = index; i < meta.tagCount; i++) {
-                    String key = readStringFromRaf(raf);
-                    if (!key.equals(tagKey)) {
-                        break;
-                    }
-                    String value = readStringFromRaf(raf);
-                    consumer.accept(value, readUidSetFromRaf(raf));
-                }
-            } catch (IOException e) {
-                throw new LogException("标签索引读取异常:" + e.getMessage());
-            }
+            readFromDisk(() -> {
+                forEachTagOnDisk(tagKey, consumer);
+                return null;
+            });
         }
         // 增量部分(flush后为空)
         Map<String, Set<String>> deltaValues = tagDelta.get(tagKey);
@@ -483,7 +480,7 @@ public class DiskIndexStore {
     /**
      * @return 二分找到的ceiling记录 [key, value]，不存在时返回null
      */
-    private long[] diskTimeCeiling(long time) {
+    private long[] diskTimeCeiling(long time) throws IOException {
         int index = diskTimeCeilingIndex(time);
         if (index < 0) {
             return null;
@@ -491,12 +488,10 @@ public class DiskIndexStore {
         try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
             raf.seek((long) index * 16);
             return new long[]{raf.readLong(), raf.readLong()};
-        } catch (IOException e) {
-            throw new LogException("时间索引读取异常:" + e.getMessage());
         }
     }
 
-    private int diskTimeCeilingIndex(long time) {
+    private int diskTimeCeilingIndex(long time) throws IOException {
         try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
             int lo = 0, hi = meta.timeCount - 1, ans = -1;
             while (lo <= hi) {
@@ -511,21 +506,17 @@ public class DiskIndexStore {
                 }
             }
             return ans;
-        } catch (IOException e) {
-            throw new LogException("时间索引读取异常:" + e.getMessage());
         }
     }
 
-    private Long readTimeKeyAt(int index) {
+    private long readTimeKeyAt(int index) throws IOException {
         try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
             raf.seek((long) index * 16);
             return raf.readLong();
-        } catch (IOException e) {
-            throw new LogException("时间索引读取异常:" + e.getMessage());
         }
     }
 
-    private int findUidIndex(String uid) {
+    private int findUidIndex(String uid) throws IOException {
         try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
              RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
             int lo = 0, hi = meta.uidCount - 1;
@@ -546,12 +537,10 @@ public class DiskIndexStore {
                 }
             }
             return -1;
-        } catch (IOException e) {
-            throw new LogException("uid索引读取异常:" + e.getMessage());
         }
     }
 
-    private LinkedList<FileRange> readUidRangesAt(int index) {
+    private LinkedList<FileRange> readUidRangesAt(int index) throws IOException {
         try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
              RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
             offRaf.seek((long) index * 8);
@@ -563,15 +552,13 @@ public class DiskIndexStore {
                 ranges.add(new FileRange(uidRaf.readLong(), uidRaf.readLong()));
             }
             return ranges;
-        } catch (IOException e) {
-            throw new LogException("uid索引读取异常:" + e.getMessage());
         }
     }
 
     /**
      * 找到首个key不小于tagKey的记录下标
      */
-    private int findTagStartIndex(String tagKey) {
+    private int findTagStartIndex(String tagKey) throws IOException {
         try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r");
              RandomAccessFile tagRaf = new RandomAccessFile(tagFile(meta.gen), "r")) {
             int lo = 0, hi = meta.tagCount - 1, ans = meta.tagCount;
@@ -588,18 +575,36 @@ public class DiskIndexStore {
                 }
             }
             return ans;
-        } catch (IOException e) {
-            throw new LogException("标签索引读取异常:" + e.getMessage());
         }
     }
 
-    private long readTagOffsetAt(int index) {
+    private long readTagOffsetAt(int index) throws IOException {
         try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r")) {
             offRaf.seek((long) index * 8);
             return offRaf.readLong();
-        } catch (IOException e) {
-            throw new LogException("标签索引读取异常:" + e.getMessage());
         }
+    }
+
+    /**
+     * 从定位到的记录开始，顺序扫描同key的标签记录
+     */
+    private Void forEachTagOnDisk(String tagKey, BiConsumer<String, Set<String>> consumer) throws IOException {
+        int index = findTagStartIndex(tagKey);
+        if (index >= meta.tagCount) {
+            return null;
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(tagFile(meta.gen), "r")) {
+            raf.seek(readTagOffsetAt(index));
+            for (int i = index; i < meta.tagCount; i++) {
+                String key = readStringFromRaf(raf);
+                if (!key.equals(tagKey)) {
+                    break;
+                }
+                String value = readStringFromRaf(raf);
+                consumer.accept(value, readUidSetFromRaf(raf));
+            }
+        }
+        return null;
     }
 
     /**
@@ -637,6 +642,39 @@ public class DiskIndexStore {
     }
 
     // ********************内部方法：杂项********************
+
+    private interface DiskReadTask<T> {
+        T run() throws IOException;
+    }
+
+    /**
+     * 执行磁盘读取；若因并发flush删除了本实例持有的旧代文件而失败，<br/>
+     * 则重读磁盘上的meta文件(原子替换的提交点，始终指向最新完整代)并重试一次
+     */
+    private <T> T readFromDisk(DiskReadTask<T> task) {
+        try {
+            return task.run();
+        } catch (IOException e) {
+            Meta latest = loadMetaQuietly();
+            if (null != latest && latest.gen != meta.gen) {
+                this.meta = latest;
+                try {
+                    return task.run();
+                } catch (IOException e2) {
+                    throw new LogException("磁盘索引读取异常(重试失败):" + e2.getMessage());
+                }
+            }
+            throw new LogException("磁盘索引读取异常:" + e.getMessage());
+        }
+    }
+
+    private Meta loadMetaQuietly() {
+        try (ObjectInputStream in = new ObjectInputStream(new BufferedInputStream(new FileInputStream(baseFile + META_SUFFIX)))) {
+            return (Meta) in.readObject();
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     private static boolean validate(Meta meta, LogCollectConfig config, File logFile) throws Exception {
         if (!meta.logFilePath.equals(logFile.getAbsolutePath())

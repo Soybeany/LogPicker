@@ -40,6 +40,7 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
             }
             // 更新索引
             long startTime = System.currentTimeMillis();
+            long readPointer;
             try (SimpleLogLineLoader lineLoader = new SimpleLogLineLoader(unit.logFile, logCollectConfig.logCharset, logCollectConfig.lineParsePattern, logCollectConfig.tagParsePattern, logCollectConfig.lineTimeFormatter);
                  LogPackLoader<ILogLineLoader> packLoader = new LogPackLoader<>(lineLoader, logCollectConfig.noUidPlaceholder, logCollectConfig.maxLinesPerResultWithNoUid, unit.uidTempMap)) {
                 lineLoader.resetTo(startByte, null); // 因为不会有旧数据，理论上这里不会null异常
@@ -48,17 +49,20 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
                 while (null != (logPack = packLoader.loadNextCompleteLogPack())) {
                     onHandleLogPack(unit, logPack);
                 }
-                unit.scannedBytes = lineLoader.getReadPointer();
+                readPointer = lineLoader.getReadPointer();
             }
-            // 扫描完成后将增量归并进磁盘索引，随后释放增量内存
+            // 扫描完成后将增量归并进磁盘索引，随后释放增量内存。
+            // flush成功才推进扫描进度；失败则保持原进度，下次扫描重扫重试(索引写入幂等)，避免数据对查询不可见
             if (unit instanceof LogIndexes) {
                 LogIndexes indexes = (LogIndexes) unit;
                 try {
-                    indexes.store.flush(unit.scannedBytes, indexes.firstLineText, unit.uidTempMap);
+                    indexes.store.flush(readPointer, indexes.firstLineText, unit.uidTempMap);
+                    unit.scannedBytes = readPointer;
                 } catch (Exception e) {
-                    // 写入失败不影响本次查询流程，下次扫描会重试
-                    recorder.write("“" + file.getName() + "”的" + unitDesc + "写入磁盘索引失败:" + e.getMessage());
+                    recorder.write("“" + file.getName() + "”的" + unitDesc + "写入磁盘索引失败，本次扫描进度不提交:" + e.getMessage());
                 }
+            } else {
+                unit.scannedBytes = readPointer;
             }
             long spendTime = System.currentTimeMillis() - startTime;
             recorder.write("“" + file.getName() + "”的" + unitDesc + "已更新(" + startByte + "~" + unit.scannedBytes + ")，耗时" + spendTime + "ms");

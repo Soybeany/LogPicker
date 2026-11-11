@@ -4,6 +4,7 @@ import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
+import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.util.TimeUtils;
 import com.soybeany.util.cache.IDataHolder;
 import org.junit.jupiter.api.Test;
@@ -40,6 +41,11 @@ class DiskIndexStoreTest {
     private static final String[] APPEND_LINES = {
             "2026-11-11 16:00:04 INFO t1 u1 {c}-more content",
             "2026-11-11 16:00:05 INFO t1 u1 {c}-TAG-border_end-",
+    };
+    private static final String[] PACK2_LINES = {
+            "2026-11-11 16:00:06 INFO t1 u1 {c}-TAG-border_start-",
+            "2026-11-11 16:00:07 INFO t1 u1 {c}-second trace part",
+            "2026-11-11 16:00:08 INFO t1 u1 {c}-TAG-border_end-",
     };
 
     @TempDir
@@ -171,7 +177,55 @@ class DiskIndexStoreTest {
         assertNull(LogIndexes.restore(newConfig(LINE_REGEX), file), "文件变小后索引应失效");
     }
 
+    @Test
+    void testUidRangesMergedAcrossFlushBoundary() throws IOException {
+        // pack1(u1完整)扫描并flush进磁盘索引
+        File file = newLogFile(INIT_LINES);
+        writeLines(file, APPEND_LINES, true);
+        LogIndexService service = newService();
+        StubHolder holder = new StubHolder();
+        LogIndexes indexes = service.updateAndGetIndexes(msgs::add, holder, file);
+
+        // pack2(同uid u1)进入增量(delta)，尚未flush
+        writeLines(file, PACK2_LINES, true);
+        service.updateAndGetIndexes(msgs::add, holder, file);
+
+        // 磁盘(pack1)与增量(pack2)的范围都应返回
+        LinkedList<FileRange> ranges = indexes.store.getUidRanges("u1");
+        String[] allLines = concat(INIT_LINES, concat(APPEND_LINES, PACK2_LINES));
+        long pack2Start = lineOffset(allLines, INIT_LINES.length + APPEND_LINES.length);
+        assertEquals(2, ranges.size(), "uid范围应合并磁盘与增量两部分:" + ranges);
+        assertEquals(0L, ranges.get(0).from, "第一段应为磁盘部分的pack1范围");
+        assertEquals(pack2Start, ranges.get(1).from, "第二段应为增量部分的pack2范围");
+    }
+
+    @Test
+    void testSelfHealAfterGenAdvanced() throws IOException {
+        // 第一次flush(gen1)，查询端持有旧代引用
+        File file = newLogFile(INIT_LINES);
+        LogIndexService service = newService();
+        StubHolder holder = new StubHolder();
+        service.updateAndGetIndexes(msgs::add, holder, file);
+        LogIndexes queryIndexes = LogIndexes.restore(newConfig(LINE_REGEX), file);
+
+        // 第二次flush(gen2)，旧代(gen1)文件被删除
+        writeLines(file, APPEND_LINES, true);
+        service.updateAndGetIndexes(msgs::add, holder, file);
+
+        // 旧实例的读取应自愈成功(自动重读meta并切换代际)
+        assertEquals(millis("2026-11-11 16:00:05"), queryIndexes.store.timeLastKey(), "时间索引应自愈读取到最新代际");
+        assertTrue(queryIndexes.store.containUid("u1"), "自愈后uid索引应可读");
+        assertNotNull(queryIndexes.store.getUidRanges("u1"), "自愈后uid范围应可读");
+        assertEquals(file.length(), queryIndexes.store.getScannedBytes(), "自愈后应采用最新代际的扫描进度");
+    }
+
     // ********************内部工具********************
+
+    private static String[] concat(String[] a, String[] b) {
+        String[] result = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, result, a.length, b.length);
+        return result;
+    }
 
     private static class StubHolder implements IDataHolder<LogIndexes> {
         private final Map<String, LogIndexes> map = new HashMap<>();
