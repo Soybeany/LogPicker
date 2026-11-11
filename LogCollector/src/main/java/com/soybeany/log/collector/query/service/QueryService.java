@@ -112,6 +112,10 @@ public class QueryService implements Closeable {
     // ********************内部方法********************
 
     private List<LogPack> queryLogPacks(QueryResult result) throws IOException {
+        // 续查时从临时文件恢复上一页的跨页残留状态(仅当本页尚未计算过)
+        if (null == result.logPacks) {
+            queryResultService.loadCarryOverState(result);
+        }
         List<LogPack> formalLogPacks = new LinkedList<>();
         boolean needMore;
         // 如果有未使用的结果，则直接使用
@@ -147,7 +151,9 @@ public class QueryService implements Closeable {
         }
         // 返回结果
         pagingAndSort(result, formalLogPacks);
-        return formalLogPacks;
+        // 页面结果与跨页残留状态写入临时文件，避免在内存驻留；导出时按需流式读取
+        queryResultService.spillPageToFiles(result, formalLogPacks);
+        return result.logPacks;
     }
 
     private void popResultsFromUidMap(QueryResult result, List<LogPack> formalLogPacks) {

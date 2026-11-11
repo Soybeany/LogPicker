@@ -1,0 +1,172 @@
+package com.soybeany.log.collector.query.data;
+
+import com.soybeany.log.core.model.LogLine;
+import com.soybeany.log.core.model.LogPack;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 查询结果临时文件存储的单元测试
+ */
+class QueryResultTempFileTest {
+
+    @TempDir
+    File tempDir;
+
+    private QueryTempFileStore store;
+
+    @BeforeEach
+    void setUp() {
+        store = new QueryTempFileStore();
+    }
+
+    @AfterEach
+    void tearDown() {
+        store.close();
+    }
+
+    @Test
+    void testWriteAndStreamReadPacks() throws IOException {
+        List<LogPack> packs = newPacks(3, 5);
+        File file = store.getFile("page.packs");
+        QueryResultFiles.writePacks(file, packs);
+
+        FileStoredLogPacks stored = new FileStoredLogPacks(file, packs.size());
+        assertEquals(3, stored.size());
+        // 流式迭代应与原列表逐条相等
+        List<LogPack> loaded = new ArrayList<>(stored);
+        assertEquals(packs.size(), loaded.size());
+        for (int i = 0; i < packs.size(); i++) {
+            assertEquals(packs.get(i).uid, loaded.get(i).uid);
+            assertEquals(packs.get(i).logLines.size(), loaded.get(i).logLines.size());
+            assertEquals(packs.get(i).logLines.get(0).content, loaded.get(i).logLines.get(0).content);
+        }
+        // 每次独立迭代都应可重复读取
+        assertEquals(3, new ArrayList<>(stored).size());
+        // get(i)随机访问
+        assertEquals(packs.get(1).uid, stored.get(1).uid);
+        // 越界
+        assertThrows(IndexOutOfBoundsException.class, () -> stored.get(3));
+        // 不可变
+        assertThrows(UnsupportedOperationException.class, () -> stored.add(packs.get(0)));
+    }
+
+    @Test
+    void testStreamingIteratorDoesNotLoadAllAtOnce() throws IOException {
+        // 无法直接断言内存，但可断言迭代器语义：耗尽后hasNext为false且再次next抛异常
+        List<LogPack> packs = newPacks(2, 2);
+        File file = store.getFile("page.packs");
+        QueryResultFiles.writePacks(file, packs);
+        Iterator<LogPack> iterator = new FileStoredLogPacks(file, packs.size()).iterator();
+        assertTrue(iterator.hasNext());
+        assertTrue(iterator.hasNext());
+        iterator.next();
+        iterator.next();
+        assertFalse(iterator.hasNext());
+        assertThrows(NoSuchElementException.class, iterator::next);
+    }
+
+    @Test
+    void testCarryOverStateRoundTrip() {
+        List<LogPack> unused = new LinkedList<>(newPacks(2, 3));
+        Map<String, LogPack> uidTempMap = new HashMap<>();
+        LogPack incomplete = newPack("u-temp", 2);
+        incomplete.endTag = null;
+        uidTempMap.put("u-temp", incomplete);
+
+        File stateFile = store.getFile("next.state");
+        QueryResultFiles.writeState(stateFile, unused, uidTempMap);
+
+        List<LogPack> restoredUnused = new LinkedList<>();
+        Map<String, LogPack> restoredTemp = new HashMap<>();
+        QueryResultFiles.readState(stateFile, restoredUnused, restoredTemp);
+
+        assertEquals(2, restoredUnused.size());
+        assertEquals("u0", restoredUnused.get(0).uid);
+        assertEquals(1, restoredTemp.size());
+        assertEquals("u-temp", restoredTemp.get("u-temp").uid);
+        // 复用容器二次读取(幂等填充)
+        QueryResultFiles.readState(stateFile, restoredUnused, restoredTemp);
+        assertEquals(2, restoredUnused.size());
+    }
+
+    @Test
+    void testAtomicWriteLeavesNoTempFile() throws IOException {
+        File file = store.getFile("page.packs");
+        QueryResultFiles.writePacks(file, newPacks(1, 1));
+        File[] files = store.getFile(".").listFiles();
+        assertEquals(1, files.length, "写入完成后目录内应只剩最终文件");
+        assertEquals("page.packs", files[0].getName());
+    }
+
+    @Test
+    void testSweepDeletesOnlyStaleFiles() throws IOException, InterruptedException {
+        File fresh = store.getFile("fresh.packs");
+        File stale = store.getFile("stale.packs");
+        QueryResultFiles.writePacks(fresh, newPacks(1, 1));
+        QueryResultFiles.writePacks(stale, newPacks(1, 1));
+        // 把stale的修改时间拨到过去
+        assertTrue(stale.setLastModified(System.currentTimeMillis() - 3600_000));
+        store.sweep(1800_000);
+        assertFalse(stale.exists(), "过期文件应被清扫");
+        assertTrue(fresh.exists(), "新鲜文件应保留");
+    }
+
+    @Test
+    void testCloseDeletesWholeDir() throws IOException {
+        File file = store.getFile("page.packs");
+        QueryResultFiles.writePacks(file, newPacks(1, 1));
+        File parent = file.getParentFile();
+        store.close();
+        assertFalse(parent.exists(), "close后整个临时目录应被删除");
+        assertFalse(Files.exists(parent.toPath()));
+    }
+
+    // ********************内部工具********************
+
+    private static List<LogPack> newPacks(int packCount, int lineCount) {
+        List<LogPack> result = new ArrayList<>();
+        for (int i = 0; i < packCount; i++) {
+            result.add(newPack("u" + i, lineCount));
+        }
+        return result;
+    }
+
+    private static LogPack newPack(String uid, int lineCount) {
+        LogPack pack = new LogPack();
+        pack.uid = uid;
+        pack.thread = "thread-" + uid;
+        LocalDateTime base = LocalDateTime.of(2026, 11, 12, 10, 0, 0);
+        for (int i = 0; i < lineCount; i++) {
+            LogLine line = new LogLine();
+            line.time = base.plusSeconds(i);
+            line.uid = uid;
+            line.thread = pack.thread;
+            line.level = "INFO";
+            line.content = "content-" + uid + "-" + i;
+            line.pos = "pos-" + i;
+            pack.logLines.add(line);
+        }
+        return pack;
+    }
+
+}

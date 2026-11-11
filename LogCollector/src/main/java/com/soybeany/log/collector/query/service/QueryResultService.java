@@ -6,10 +6,13 @@ import com.soybeany.log.collector.common.service.BaseScanService;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.FileParam;
+import com.soybeany.log.collector.query.data.FileStoredLogPacks;
 import com.soybeany.log.collector.query.data.QueryContext;
 import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
 import com.soybeany.log.collector.query.data.QueryResult;
+import com.soybeany.log.collector.query.data.QueryResultFiles;
+import com.soybeany.log.collector.query.data.QueryTempFileStore;
 import com.soybeany.log.collector.query.factory.ModuleFactory;
 import com.soybeany.log.collector.query.processor.LogFilter;
 import com.soybeany.log.collector.query.processor.Preprocessor;
@@ -18,12 +21,14 @@ import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.collector.scan.ScanService;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.model.LogException;
+import com.soybeany.log.core.model.LogPack;
 import com.soybeany.log.core.util.TimeUtils;
 import com.soybeany.util.cache.IDataHolder;
 
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -44,6 +49,10 @@ public class QueryResultService implements Closeable {
     private final ScanService scanService;
     private final IDataHolder<LogIndexes> indexesHolder;
     private final IDataHolder<QueryResult> resultHolder;
+    /**
+     * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
+     */
+    private final QueryTempFileStore tempFileStore = new QueryTempFileStore();
 
     public QueryResultService(LogCollectConfig logCollectConfig, FileProvider fileProvider,
                               List<ModuleFactory> moduleFactories, RangeService rangeService,
@@ -63,6 +72,7 @@ public class QueryResultService implements Closeable {
     @Override
     public void close() throws IOException {
         fileProvider.close();
+        tempFileStore.close();
         if (null != indexesHolder) {
             indexesHolder.close();
         }
@@ -119,6 +129,8 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryResult getNewResult(Map<String, String[]> param) {
+        // 顺手清扫已被holder过期/逐出的结果临时文件
+        tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
         QueryParam queryParam = new QueryParam(logCollectConfig, param);
         QueryContext context = new QueryContext(queryParam);
         List<Preprocessor> preprocessors = new LinkedList<>();
@@ -222,6 +234,43 @@ public class QueryResultService implements Closeable {
             indexesHolder.put(unitKey, indexes, logCollectConfig.indexRetainSec);
         }
         return indexes;
+    }
+
+    /**
+     * 续查开始时调用：从临时文件恢复上一页的跨页残留状态(先清空再填充，保证失败重试的幂等)。<br/>
+     * 状态文件保留到本页成功完成后再删除，中途失败时重试仍可恢复
+     */
+    public void loadCarryOverState(QueryResult result) {
+        File stateFile = tempFileStore.getFile(result.id + ".state");
+        if (!stateFile.isFile()) {
+            return;
+        }
+        QueryResultFiles.readState(stateFile, result.context.unusedFilteredResults, result.context.uidTempMap);
+    }
+
+    /**
+     * 页面计算完成时调用：<br/>
+     * 1.存在下一页时先把跨页残留状态写入下一页的状态文件(原子替换，失败则内存状态保留供重试)<br/>
+     * 2.页面结果写入临时文件并以FileStoredLogPacks承载，内存不再驻留<br/>
+     * 3.全部落盘成功后清空内存残留状态并删除本页状态文件
+     */
+    public void spillPageToFiles(QueryResult result, List<LogPack> formalLogPacks) {
+        if (null != result.nextId) {
+            File stateFile = tempFileStore.getFile(result.nextId + ".state");
+            QueryResultFiles.writeState(stateFile, result.context.unusedFilteredResults, result.context.uidTempMap);
+        }
+        File packsFile = tempFileStore.getFile(result.id + ".packs");
+        QueryResultFiles.writePacks(packsFile, formalLogPacks);
+        result.logPacks = new FileStoredLogPacks(packsFile, formalLogPacks.size());
+        if (null != result.nextId) {
+            result.context.unusedFilteredResults.clear();
+            result.context.uidTempMap.clear();
+            try {
+                Files.deleteIfExists(tempFileStore.getFile(result.id + ".state").toPath());
+            } catch (IOException e) {
+                throw new LogException("跨页状态临时文件清理异常:" + e.getMessage());
+            }
+        }
     }
 
     private FileRange getTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
