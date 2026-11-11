@@ -32,6 +32,10 @@ public class DiskIndexStore {
     private static final String UID_OFF_SUFFIX = ".uidoff.g";
     private static final String TAG_SUFFIX = ".tag.g";
     private static final String TAG_OFF_SUFFIX = ".tagoff.g";
+    /**
+     * 索引文件名前缀为日志路径的md5(定长32个十六进制字符)
+     */
+    private static final int MD5_LEN = 32;
 
     private final LogCollectConfig config;
     private final File logFile;
@@ -733,7 +737,11 @@ public class DiskIndexStore {
     }
 
     private Meta loadMetaQuietly() {
-        try (ObjectInputStream in = new ObjectInputStream(new BufferedInputStream(new FileInputStream(baseFile + META_SUFFIX)))) {
+        return loadMetaQuietly(new File(baseFile + META_SUFFIX));
+    }
+
+    private static Meta loadMetaQuietly(File metaFile) {
+        try (ObjectInputStream in = new ObjectInputStream(new BufferedInputStream(new FileInputStream(metaFile)))) {
             return (Meta) in.readObject();
         } catch (Exception e) {
             return null;
@@ -767,20 +775,24 @@ public class DiskIndexStore {
     }
 
     private static String getBaseFile(LogCollectConfig config, File logFile) {
-        File dir;
-        if (null != config.indexSnapshotDir && !config.indexSnapshotDir.isEmpty()) {
-            dir = new File(config.indexSnapshotDir);
-        } else {
-            File parent = logFile.getParentFile();
-            dir = new File(null != parent ? parent : new File("."), DIR_NAME);
-        }
         String fileName;
         try {
             fileName = BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
         } catch (Exception e) {
             throw new LogException(e);
         }
-        return new File(dir, fileName).getAbsolutePath();
+        return new File(getIndexDir(config, logFile), fileName).getAbsolutePath();
+    }
+
+    /**
+     * 获取索引文件所在目录：配置了快照目录时全局共用，否则为日志文件同级的logpicker-index
+     */
+    public static File getIndexDir(LogCollectConfig config, File logFile) {
+        if (null != config.indexSnapshotDir && !config.indexSnapshotDir.isEmpty()) {
+            return new File(config.indexSnapshotDir);
+        }
+        File parent = logFile.getParentFile();
+        return new File(null != parent ? parent : new File("."), DIR_NAME);
     }
 
     private static File timeFile(String base, int gen) {
@@ -895,6 +907,91 @@ public class DiskIndexStore {
             deleteQuietly(uidOffFile(base, gen));
             deleteQuietly(tagFile(base, gen));
             deleteQuietly(tagOffFile(base, gen));
+        }
+    }
+
+    // ********************孤儿清理********************
+
+    /**
+     * 清扫索引目录中的孤儿文件，供定时/手动刷新周期调用：<br/>
+     * 1.对应日志文件已不存在(被滚动或删除)的整组索引文件；<br/>
+     * 2.无有效meta且全部文件超过阈值的残留(首次flush中断的半成品)；<br/>
+     * 3.超过当前代际且超过阈值的崩溃残留文件与meta临时文件。<br/>
+     * 仅清理最后修改时间早于阈值的文件，避免误删并发flush正在写入的新文件
+     */
+    public static void sweepIndexDir(File indexDir, long staleThresholdMs) {
+        File[] files = indexDir.listFiles(File::isFile);
+        if (null == files || 0 == files.length) {
+            return;
+        }
+        long deadline = System.currentTimeMillis() - staleThresholdMs;
+        // 按基础文件名(md5，定长32字符)分组，一组即一个日志文件的全部索引文件
+        Map<String, List<File>> groups = new LinkedHashMap<>();
+        for (File file : files) {
+            String name = file.getName();
+            if (name.length() <= MD5_LEN) {
+                continue;
+            }
+            groups.computeIfAbsent(name.substring(0, MD5_LEN), k -> new LinkedList<>()).add(file);
+        }
+        for (Map.Entry<String, List<File>> entry : groups.entrySet()) {
+            try {
+                sweepGroup(entry.getKey(), entry.getValue(), deadline);
+            } catch (Exception ignored) {
+                // 单组清理失败不影响其他组
+            }
+        }
+    }
+
+    private static void sweepGroup(String baseName, List<File> files, long deadline) {
+        File metaFile = new File(files.get(0).getParentFile(), baseName + META_SUFFIX);
+        Meta meta = metaFile.isFile() ? loadMetaQuietly(metaFile) : null;
+        if (null == meta) {
+            // 无有效meta：全部文件都已过阈值时视为flush中断的半成品，整组删除
+            boolean allStale = true;
+            for (File file : files) {
+                if (file.lastModified() >= deadline) {
+                    allStale = false;
+                    break;
+                }
+            }
+            if (allStale) {
+                files.forEach(DiskIndexStore::deleteQuietly);
+            }
+            return;
+        }
+        // 日志文件已不存在时整组索引失效；meta本身过阈值才删，避免日志短暂不可见(如网络盘抖动)时误删
+        if (!new File(meta.logFilePath).isFile() && metaFile.lastModified() < deadline) {
+            files.forEach(DiskIndexStore::deleteQuietly);
+            return;
+        }
+        // 有meta且日志存在：仅清理超过当前代际的崩溃残留与meta临时文件
+        for (File file : files) {
+            if (file.lastModified() >= deadline) {
+                continue;
+            }
+            String name = file.getName();
+            if (name.equals(baseName + META_SUFFIX)) {
+                continue;
+            }
+            if (name.equals(metaFile.getName() + TMP_SUFFIX) || isGenAbove(name, meta.gen)) {
+                deleteQuietly(file);
+            }
+        }
+    }
+
+    /**
+     * 判断文件名是否携带高于当前代际的代数(如.time.g5且当前gen为4)
+     */
+    private static boolean isGenAbove(String name, int currentGen) {
+        int index = name.lastIndexOf(".g");
+        if (index < 0) {
+            return false;
+        }
+        try {
+            return Integer.parseInt(name.substring(index + 2)) > currentGen;
+        } catch (NumberFormatException e) {
+            return false;
         }
     }
 

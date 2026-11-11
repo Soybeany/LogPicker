@@ -2,11 +2,13 @@ package com.soybeany.log.collector.common.model;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
+import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.util.TimeUtils;
 import com.soybeany.util.cache.IDataHolder;
+import com.soybeany.config.BDCipherUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -101,6 +103,21 @@ class DiskIndexStoreTest {
             offset += lines[i].length() + 2; // \r\n
         }
         return offset;
+    }
+
+    /**
+     * 日志文件对应的索引基础文件名(md5)
+     */
+    private static String baseNameOf(File logFile) throws Exception {
+        return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
+    }
+
+    /**
+     * 索引目录中属于指定基础名的全部文件
+     */
+    private static List<File> groupFiles(File indexDir, String base) {
+        File[] files = indexDir.listFiles(f -> f.isFile() && f.getName().startsWith(base));
+        return null == files ? Collections.emptyList() : new ArrayList<>(Arrays.asList(files));
     }
 
     // ********************测试用例********************
@@ -222,6 +239,82 @@ class DiskIndexStoreTest {
         assertTrue(queryIndexes.store.containUid("u1"), "自愈后uid索引应可读");
         assertNotNull(queryIndexes.store.getUidRanges("u1"), "自愈后uid范围应可读");
         assertEquals(file.length(), queryIndexes.store.getScannedBytes(), "自愈后应采用最新代际的扫描进度");
+    }
+
+    @Test
+    void testSweepDeletesGroupWhenLogFileDeleted() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+        assertTrue(groupFiles(indexDir, base).size() > 0, "清扫前应有索引文件");
+
+        // 日志文件被滚动删除，meta已超过阈值时整组索引应被清扫
+        assertTrue(file.delete());
+        File metaFile = new File(indexDir, base + ".meta");
+        assertTrue(metaFile.setLastModified(System.currentTimeMillis() - 2 * 3600_000L));
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L);
+        assertEquals(0, groupFiles(indexDir, base).size(), "日志删除后整组索引应被清扫");
+    }
+
+    @Test
+    void testSweepKeepsFreshGroupOfExistingLogFile() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+
+        // 日志文件存在且meta新鲜，清扫后整组保留
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L);
+        Set<String> remainNames = new HashSet<>();
+        for (File f : groupFiles(indexDir, base)) {
+            remainNames.add(f.getName());
+        }
+        assertTrue(remainNames.contains(base + ".meta"), "有效meta应保留:" + remainNames);
+        assertTrue(remainNames.contains(base + ".time.g1"), "当前代际文件应保留:" + remainNames);
+    }
+
+    @Test
+    void testSweepRemovesCrashLeftoversAboveCurrentGen() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+
+        // 模拟flush中断残留：meta临时文件与超代际文件(均拨到2小时前)
+        File metaTmp = new File(indexDir, base + ".meta.tmp");
+        File staleGen = new File(indexDir, base + ".time.g99");
+        assertTrue(metaTmp.createNewFile());
+        assertTrue(staleGen.createNewFile());
+        long past = System.currentTimeMillis() - 2 * 3600_000L;
+        assertTrue(metaTmp.setLastModified(past));
+        assertTrue(staleGen.setLastModified(past));
+
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L);
+        assertFalse(metaTmp.exists(), "meta临时文件应被清扫");
+        assertFalse(staleGen.exists(), "超代际残留文件应被清扫");
+        assertTrue(new File(indexDir, base + ".meta").exists(), "有效meta应保留");
+        assertTrue(new File(indexDir, base + ".time.g1").exists(), "当前代际文件应保留");
+    }
+
+    @Test
+    void testSweepDeletesStaleGroupWithoutMeta() throws Exception {
+        File indexDir = new File(dir, "logpicker-index");
+        assertTrue((indexDir.mkdirs() || indexDir.isDirectory()));
+        String base = baseNameOf(new File(dir, "ghost.log"));
+        // 无meta的半成品组：全部过期时删除；存在新鲜文件时保留
+        File staleFile = new File(indexDir, base + ".time.g1");
+        assertTrue(staleFile.createNewFile());
+        assertTrue(staleFile.setLastModified(System.currentTimeMillis() - 2 * 3600_000L));
+
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L);
+        assertFalse(staleFile.exists(), "无meta且全部过期的半成品组应被清扫");
+
+        File freshFile = new File(indexDir, base + ".uid.g1");
+        assertTrue(freshFile.createNewFile());
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L);
+        assertTrue(freshFile.exists(), "组内存在新鲜文件时不应清扫(可能正在首次flush)");
+        assertTrue(freshFile.delete());
     }
 
     // ********************内部工具********************

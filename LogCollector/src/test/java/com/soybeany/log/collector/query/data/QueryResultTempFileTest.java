@@ -18,6 +18,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -36,7 +37,7 @@ class QueryResultTempFileTest {
 
     @BeforeEach
     void setUp() {
-        store = new QueryTempFileStore();
+        store = new QueryTempFileStore(1800_000);
     }
 
     @AfterEach
@@ -139,6 +140,48 @@ class QueryResultTempFileTest {
         store.close();
         assertFalse(parent.exists(), "close后整个临时目录应被删除");
         assertFalse(Files.exists(parent.toPath()));
+    }
+
+    @Test
+    void testSweepDeletesOrphanDirsOfDeadInstances() throws IOException {
+        // 用独立的基目录，模拟多个实例共享logpicker-query基目录
+        File base = new File(tempDir, "logpicker-query");
+        QueryTempFileStore alive = new QueryTempFileStore(base, 60_000);
+        QueryTempFileStore dead = new QueryTempFileStore(base, 60_000);
+        // dead实例写入文件后"死亡"(不再活动)：目录最后修改时间拨到2小时前
+        QueryResultFiles.writePacks(dead.getFile("page.packs"), newPacks(1, 1));
+        assertTrue(dead.getDir().setLastModified(System.currentTimeMillis() - 7200_000));
+        // 活跃实例近期虽无新写入，但目录应保留
+        QueryResultFiles.writePacks(alive.getFile("page.packs"), newPacks(1, 1));
+        QueryTempFileStore sweeper = new QueryTempFileStore(base, 60_000);
+        try {
+            sweeper.sweep(1800_000);
+            assertFalse(dead.getDir().exists(), "死亡实例的孤儿目录应被清扫");
+            assertTrue(alive.getDir().exists(), "活跃实例的目录应保留");
+            assertTrue(sweeper.getDir().exists(), "清扫者自身的目录应保留");
+        } finally {
+            alive.close();
+            dead.close();
+            sweeper.close();
+        }
+    }
+
+    @Test
+    void testSweepKeepsFreshOrphanDirs() throws IOException {
+        File base = new File(tempDir, "logpicker-query-fresh");
+        QueryTempFileStore sweeper = new QueryTempFileStore(base, 60_000);
+        // 其他实例的目录足够新鲜(即使它已死亡不久)，不应被清扫
+        File foreign = new File(base, UUID.randomUUID().toString());
+        assertTrue(foreign.mkdirs());
+        QueryTempFileStore victim = new QueryTempFileStore(base, 60_000);
+        try {
+            sweeper.sweep(0);
+            assertTrue(foreign.exists(), "新鲜的目录不应被清扫");
+            assertTrue(victim.getDir().exists(), "清扫者自身的目录应保留");
+        } finally {
+            sweeper.close();
+            victim.close();
+        }
     }
 
     // ********************内部工具********************

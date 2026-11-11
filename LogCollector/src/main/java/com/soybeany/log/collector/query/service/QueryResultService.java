@@ -3,6 +3,7 @@ package com.soybeany.log.collector.query.service;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.service.BaseScanService;
+import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.FileParam;
@@ -52,7 +53,7 @@ public class QueryResultService implements Closeable {
     /**
      * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
      */
-    private final QueryTempFileStore tempFileStore = new QueryTempFileStore();
+    private final QueryTempFileStore tempFileStore;
 
     public QueryResultService(LogCollectConfig logCollectConfig, FileProvider fileProvider,
                               List<ModuleFactory> moduleFactories, RangeService rangeService,
@@ -65,6 +66,7 @@ public class QueryResultService implements Closeable {
         this.scanService = new ScanService(logCollectConfig);
         this.indexesHolder = indexesHolder;
         this.resultHolder = resultHolder;
+        this.tempFileStore = new QueryTempFileStore((logCollectConfig.resultRetainSec + 60L) * 1000L);
     }
 
     // ****************************************公开方法****************************************
@@ -106,16 +108,45 @@ public class QueryResultService implements Closeable {
 
     /**
      * 扫描指定文件范围内的日志增量并写入磁盘索引，完成后释放相关内存。<br/>
-     * 由用户或定时器触发，查询路径不执行扫描。
+     * 由用户或定时器触发，查询路径不执行扫描。<br/>
+     * 每次刷新顺带清扫过期的查询结果临时文件与孤儿索引文件，保证临时文件可自动回收
      */
     public void refreshIndexes(FileParam param) {
-        for (File logFile : fileProvider.onGetFiles(param)) {
+        // 清扫过期/孤儿查询结果临时文件
+        tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
+        List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+        // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)
+        sweepIndexDirs(logFiles);
+        for (File logFile : logFiles) {
             // 增量在updateAndGet内部flush进磁盘索引，随后释放
             scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
         }
     }
 
     // ****************************************内部方法****************************************
+
+    /**
+     * 索引孤儿清扫的阈值：1小时，避免误删并发flush正在写入的文件
+     */
+    private static final long INDEX_SWEEP_STALE_MS = 60 * 60 * 1000L;
+
+    /**
+     * 汇总本次刷新涉及的索引目录并执行孤儿清扫：<br/>
+     * 配置了快照目录时全局共用一个目录，否则为各日志文件同级的logpicker-index
+     */
+    private void sweepIndexDirs(List<File> logFiles) {
+        try {
+            Set<File> dirs = new LinkedHashSet<>();
+            for (File logFile : logFiles) {
+                dirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
+            }
+            for (File dir : dirs) {
+                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS);
+            }
+        } catch (Exception ignored) {
+            // 清扫失败不影响刷新主流程
+        }
+    }
 
     private QueryResult loadResultFromParam(Map<String, String[]> param) {
         String resultId = QueryParam.getResultId(param);
