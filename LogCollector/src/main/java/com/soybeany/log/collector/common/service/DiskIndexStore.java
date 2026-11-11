@@ -62,9 +62,10 @@ public class DiskIndexStore {
     }
 
     /**
-     * 从磁盘恢复索引，校验失败时清理文件并返回null
+     * 从磁盘恢复索引，校验失败时清理文件并返回null。<br/>
+     * 校验过程会读取日志首行，结果一并返回，供调用方避免重复IO
      */
-    public static DiskIndexStore restore(LogCollectConfig config, File logFile) {
+    public static RestoreResult restore(LogCollectConfig config, File logFile) {
         File metaFile = new File(getBaseFile(config, logFile) + META_SUFFIX);
         if (!metaFile.isFile()) {
             return null;
@@ -78,8 +79,10 @@ public class DiskIndexStore {
             return null;
         }
         try {
-            if (validate(meta, config, logFile)) {
-                return new DiskIndexStore(config, logFile, meta);
+            // 首行只读一次，校验与构造共用
+            String firstLineText = BaseUnit.readFirstLine(logFile, config.logCharset);
+            if (validate(meta, config, logFile, firstLineText)) {
+                return new RestoreResult(new DiskIndexStore(config, logFile, meta), firstLineText);
             }
         } catch (Exception ignored) {
             // 校验过程异常视为失效
@@ -87,6 +90,19 @@ public class DiskIndexStore {
         deleteStoreFiles(getBaseFile(config, logFile), meta.gen);
         deleteQuietly(metaFile);
         return null;
+    }
+
+    /**
+     * 恢复结果：磁盘索引store与其校验时读取的首行文本
+     */
+    public static class RestoreResult {
+        public final DiskIndexStore store;
+        public final String firstLineText;
+
+        RestoreResult(DiskIndexStore store, String firstLineText) {
+            this.store = store;
+            this.firstLineText = firstLineText;
+        }
     }
 
     // ********************扫描写入(需持有unit锁)********************
@@ -109,9 +125,21 @@ public class DiskIndexStore {
     }
 
     /**
-     * 将增量流式归并进磁盘索引文件，成功后释放增量内存
+     * 将增量流式归并进磁盘索引文件，成功后释放增量内存。<br/>
+     * 同一索引文件的全局锁保证多实例(刷新与查询路径)并发flush时不会写坏同一代文件
      */
     public void flush(long scannedBytes, String firstLineText, Map<String, LogPack> uidTempMap) throws IOException {
+        synchronized (flushLockFor(baseFile)) {
+            doFlush(scannedBytes, firstLineText, uidTempMap);
+        }
+    }
+
+    private void doFlush(long scannedBytes, String firstLineText, Map<String, LogPack> uidTempMap) throws IOException {
+        // flush前从磁盘重同步meta代际，避免持有旧meta的实例写出重复的代际文件
+        Meta diskMeta = loadMetaQuietly();
+        if (null != diskMeta && (null == meta || diskMeta.gen > meta.gen)) {
+            this.meta = diskMeta;
+        }
         // 确保索引目录存在
         File parentDir = new File(baseFile).getParentFile();
         if (null != parentDir && !parentDir.isDirectory() && !parentDir.mkdirs()) {
@@ -191,7 +219,41 @@ public class DiskIndexStore {
         if (uidDelta.containsKey(uid)) {
             return true;
         }
-        return null != meta && meta.uidCount > 0 && readFromDisk(() -> findUidIndex(uid)) >= 0;
+        return null != meta && meta.uidCount > 0 && readFromDisk(() -> {
+            try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
+                 RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
+                return findUidIndex(uid, offRaf, uidRaf) >= 0;
+            }
+        });
+    }
+
+    /**
+     * 批量筛选存在的uid：增量部分直接判断，磁盘部分单次打开索引文件完成全部二分查找
+     */
+    public Set<String> filterExistingUids(Collection<String> uids) {
+        Set<String> result = new LinkedHashSet<>();
+        List<String> diskCandidates = new LinkedList<>();
+        for (String uid : uids) {
+            if (uidDelta.containsKey(uid)) {
+                result.add(uid);
+            } else {
+                diskCandidates.add(uid);
+            }
+        }
+        if (null != meta && meta.uidCount > 0 && !diskCandidates.isEmpty()) {
+            readFromDisk(() -> {
+                try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
+                     RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
+                    for (String uid : diskCandidates) {
+                        if (findUidIndex(uid, offRaf, uidRaf) >= 0) {
+                            result.add(uid);
+                        }
+                    }
+                }
+                return null;
+            });
+        }
+        return result;
     }
 
     /**
@@ -202,8 +264,11 @@ public class DiskIndexStore {
         // 磁盘部分(可能已被并发flush推进代际，读取失败会自动重读meta重试)
         if (null != meta && meta.uidCount > 0) {
             LinkedList<FileRange> diskRanges = readFromDisk(() -> {
-                int index = findUidIndex(uid);
-                return index < 0 ? null : readUidRangesAt(index);
+                try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
+                     RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
+                    int index = findUidIndex(uid, offRaf, uidRaf);
+                    return index < 0 ? null : readUidRangesAt(index, offRaf, uidRaf);
+                }
             });
             if (null != diskRanges) {
                 result.addAll(diskRanges);
@@ -516,92 +581,82 @@ public class DiskIndexStore {
         }
     }
 
-    private int findUidIndex(String uid) throws IOException {
-        try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
-             RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
-            int lo = 0, hi = meta.uidCount - 1;
-            while (lo <= hi) {
-                int mid = (lo + hi) >>> 1;
-                offRaf.seek((long) mid * 8);
-                long offset = offRaf.readLong();
-                uidRaf.seek(offset);
-                String cur = readStringFromRaf(uidRaf);
-                int cmp = cur.compareTo(uid);
-                if (0 == cmp) {
-                    return mid;
-                }
-                if (cmp < 0) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
-                }
+    private int findUidIndex(String uid, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
+        int lo = 0, hi = meta.uidCount - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            offRaf.seek((long) mid * 8);
+            long offset = offRaf.readLong();
+            uidRaf.seek(offset);
+            String cur = readStringFromRaf(uidRaf);
+            int cmp = cur.compareTo(uid);
+            if (0 == cmp) {
+                return mid;
             }
-            return -1;
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
         }
+        return -1;
     }
 
-    private LinkedList<FileRange> readUidRangesAt(int index) throws IOException {
-        try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
-             RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
-            offRaf.seek((long) index * 8);
-            uidRaf.seek(offRaf.readLong());
-            readStringFromRaf(uidRaf); // 跳过uid
-            int rangeCount = uidRaf.readInt();
-            LinkedList<FileRange> ranges = new LinkedList<>();
-            for (int i = 0; i < rangeCount; i++) {
-                ranges.add(new FileRange(uidRaf.readLong(), uidRaf.readLong()));
-            }
-            return ranges;
+    private LinkedList<FileRange> readUidRangesAt(int index, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
+        offRaf.seek((long) index * 8);
+        uidRaf.seek(offRaf.readLong());
+        readStringFromRaf(uidRaf); // 跳过uid
+        int rangeCount = uidRaf.readInt();
+        LinkedList<FileRange> ranges = new LinkedList<>();
+        for (int i = 0; i < rangeCount; i++) {
+            ranges.add(new FileRange(uidRaf.readLong(), uidRaf.readLong()));
         }
+        return ranges;
     }
 
     /**
      * 找到首个key不小于tagKey的记录下标
      */
-    private int findTagStartIndex(String tagKey) throws IOException {
-        try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r");
-             RandomAccessFile tagRaf = new RandomAccessFile(tagFile(meta.gen), "r")) {
-            int lo = 0, hi = meta.tagCount - 1, ans = meta.tagCount;
-            while (lo <= hi) {
-                int mid = (lo + hi) >>> 1;
-                offRaf.seek((long) mid * 8);
-                tagRaf.seek(offRaf.readLong());
-                String key = readStringFromRaf(tagRaf);
-                if (key.compareTo(tagKey) >= 0) {
-                    ans = mid;
-                    hi = mid - 1;
-                } else {
-                    lo = mid + 1;
-                }
+    private int findTagStartIndex(String tagKey, RandomAccessFile offRaf, RandomAccessFile tagRaf) throws IOException {
+        int lo = 0, hi = meta.tagCount - 1, ans = meta.tagCount;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            offRaf.seek((long) mid * 8);
+            tagRaf.seek(offRaf.readLong());
+            String key = readStringFromRaf(tagRaf);
+            if (key.compareTo(tagKey) >= 0) {
+                ans = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
             }
-            return ans;
         }
+        return ans;
     }
 
-    private long readTagOffsetAt(int index) throws IOException {
-        try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r")) {
-            offRaf.seek((long) index * 8);
-            return offRaf.readLong();
-        }
+    private long readTagOffsetAt(int index, RandomAccessFile offRaf) throws IOException {
+        offRaf.seek((long) index * 8);
+        return offRaf.readLong();
     }
 
     /**
-     * 从定位到的记录开始，顺序扫描同key的标签记录
+     * 从定位到的记录开始，顺序扫描同key的标签记录；单次打开文件对完成定位与扫描
      */
     private Void forEachTagOnDisk(String tagKey, BiConsumer<String, Set<String>> consumer) throws IOException {
-        int index = findTagStartIndex(tagKey);
-        if (index >= meta.tagCount) {
-            return null;
-        }
-        try (RandomAccessFile raf = new RandomAccessFile(tagFile(meta.gen), "r")) {
-            raf.seek(readTagOffsetAt(index));
+        try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r");
+             RandomAccessFile tagRaf = new RandomAccessFile(tagFile(meta.gen), "r")) {
+            int index = findTagStartIndex(tagKey, offRaf, tagRaf);
+            if (index >= meta.tagCount) {
+                return null;
+            }
+            tagRaf.seek(readTagOffsetAt(index, offRaf));
             for (int i = index; i < meta.tagCount; i++) {
-                String key = readStringFromRaf(raf);
+                String key = readStringFromRaf(tagRaf);
                 if (!key.equals(tagKey)) {
                     break;
                 }
-                String value = readStringFromRaf(raf);
-                consumer.accept(value, readUidSetFromRaf(raf));
+                String value = readStringFromRaf(tagRaf);
+                consumer.accept(value, readUidSetFromRaf(tagRaf));
             }
         }
         return null;
@@ -643,6 +698,15 @@ public class DiskIndexStore {
 
     // ********************内部方法：杂项********************
 
+    /**
+     * 按索引文件路径的全局flush锁，串行化多实例对同一索引文件的写入
+     */
+    private static final Map<String, Object> FLUSH_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static Object flushLockFor(String baseFile) {
+        return FLUSH_LOCKS.computeIfAbsent(baseFile, k -> new Object());
+    }
+
     private interface DiskReadTask<T> {
         T run() throws IOException;
     }
@@ -676,10 +740,10 @@ public class DiskIndexStore {
         }
     }
 
-    private static boolean validate(Meta meta, LogCollectConfig config, File logFile) throws Exception {
+    private static boolean validate(Meta meta, LogCollectConfig config, File logFile, String firstLineText) throws Exception {
         if (!meta.logFilePath.equals(logFile.getAbsolutePath())
                 || !meta.configMd5.equals(calcConfigMd5(config))
-                || !meta.firstLineText.equals(BaseUnit.readFirstLine(logFile, config.logCharset))
+                || !meta.firstLineText.equals(firstLineText)
                 || meta.scannedBytes < 0 || meta.scannedBytes > logFile.length()
                 || meta.gen < 1
                 || (meta.timeCount > 0 && timeFile(getBaseFile(config, logFile), meta.gen).length() != (long) meta.timeCount * 16)

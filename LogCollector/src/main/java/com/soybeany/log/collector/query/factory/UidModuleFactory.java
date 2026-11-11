@@ -8,7 +8,6 @@ import com.soybeany.log.collector.query.processor.RangeLimiter;
 import com.soybeany.log.core.model.FileRange;
 
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -51,12 +50,8 @@ public class UidModuleFactory implements ModuleFactory {
 
         @Override
         public Set<String> onSetupUnfilteredUidSet(FileRange timeRange, QueryIndexes indexes) {
-            Set<String> result = new LinkedHashSet<>();
-            for (String uid : uidSet) {
-                if (indexes.containUid(uid)) {
-                    result.add(uid);
-                }
-            }
+            // 批量筛选存在的uid，磁盘索引单次打开完成全部二分查找
+            Set<String> result = indexes.filterExistingUids(uidSet);
             RangeLimiter.filterUidSetByTimeRange(rangeService, result, timeRange, indexes);
             return result;
         }

@@ -63,6 +63,20 @@ public class QueryIndexes {
         }
     }
 
+    /**
+     * 批量筛选存在的uid(磁盘部分单次打开索引文件完成全部二分查找)
+     */
+    public Set<String> filterExistingUids(Collection<String> uids) {
+        try {
+            logIndexes.lock.lock();
+            Set<String> result = logIndexes.store.filterExistingUids(uids);
+            result.addAll(uidRanges.keySet());
+            return result;
+        } finally {
+            logIndexes.lock.unlock();
+        }
+    }
+
     public LinkedList<FileRange> getMergedRanges(RangeService service, String uid) {
         LinkedList<FileRange> ranges = getRanges(uid);
         return service.merge(ranges);

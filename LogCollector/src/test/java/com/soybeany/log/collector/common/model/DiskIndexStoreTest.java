@@ -197,6 +197,11 @@ class DiskIndexStoreTest {
         assertEquals(2, ranges.size(), "uid范围应合并磁盘与增量两部分:" + ranges);
         assertEquals(0L, ranges.get(0).from, "第一段应为磁盘部分的pack1范围");
         assertEquals(pack2Start, ranges.get(1).from, "第二段应为增量部分的pack2范围");
+        // 批量筛选应同时命中磁盘与增量中的uid
+        Set<String> filtered = indexes.store.filterExistingUids(Arrays.asList("u1", "not-exist"));
+        assertEquals(Collections.singleton("u1"), filtered, "批量筛选应合并磁盘与增量判断:" + filtered);
+        assertTrue(indexes.store.containUid("u1"));
+        assertFalse(indexes.store.containUid("not-exist"));
     }
 
     @Test

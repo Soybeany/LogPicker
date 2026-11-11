@@ -23,22 +23,23 @@ public class LogIndexes extends BaseUnit {
         this.store = DiskIndexStore.createNew(logCollectConfig, logFile);
     }
 
-    LogIndexes(LogCollectConfig logCollectConfig, File logFile, DiskIndexStore store) {
-        super(logCollectConfig, logFile);
+    LogIndexes(LogCollectConfig logCollectConfig, File logFile, DiskIndexStore store, String firstLineText) {
+        super(logCollectConfig, logFile, getConfigMd5(logCollectConfig), firstLineText);
         this.store = store;
     }
 
     /**
-     * 从磁盘恢复索引单元，失效时返回null
+     * 从磁盘恢复索引单元，失效时返回null。<br/>
+     * 首行文本复用store校验时读取的结果，避免重复IO
      */
     public static LogIndexes restore(LogCollectConfig logCollectConfig, File logFile) {
-        DiskIndexStore store = DiskIndexStore.restore(logCollectConfig, logFile);
-        if (null == store) {
+        DiskIndexStore.RestoreResult restored = DiskIndexStore.restore(logCollectConfig, logFile);
+        if (null == restored) {
             return null;
         }
-        LogIndexes indexes = new LogIndexes(logCollectConfig, logFile, store);
-        indexes.scannedBytes = store.getScannedBytes();
-        indexes.uidTempMap.putAll(store.getUidTempMap());
+        LogIndexes indexes = new LogIndexes(logCollectConfig, logFile, restored.store, restored.firstLineText);
+        indexes.scannedBytes = restored.store.getScannedBytes();
+        indexes.uidTempMap.putAll(restored.store.getUidTempMap());
         return indexes;
     }
 

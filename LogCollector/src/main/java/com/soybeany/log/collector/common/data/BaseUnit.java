@@ -51,7 +51,7 @@ public class BaseUnit implements Serializable {
 
     // ********************静态方法区********************
 
-    private static String getConfigMd5(LogCollectConfig config) {
+    protected static String getConfigMd5(LogCollectConfig config) {
         try {
             return config.getConfigMd5();
         } catch (Exception e) {
@@ -74,10 +74,16 @@ public class BaseUnit implements Serializable {
     // ********************普通方法区********************
 
     public BaseUnit(LogCollectConfig logCollectConfig, File logFile) {
+        this(logCollectConfig, logFile, getConfigMd5(logCollectConfig), readFirstLine(logFile, logCollectConfig.logCharset));
+    }
+
+    /**
+     * 供子类传入已计算好的configMd5与首行文本，避免重复计算/IO
+     */
+    protected BaseUnit(LogCollectConfig logCollectConfig, File logFile, String configMd5, String firstLineText) {
         this.logFile = logFile;
-        this.configMd5 = getConfigMd5(logCollectConfig);
-        // 使用配置的日志字符集读取首行，避免与平台默认字符集不一致导致校验误判
-        this.firstLineText = readFirstLine(logFile, logCollectConfig.logCharset);
+        this.configMd5 = configMd5;
+        this.firstLineText = firstLineText;
     }
 
     /**

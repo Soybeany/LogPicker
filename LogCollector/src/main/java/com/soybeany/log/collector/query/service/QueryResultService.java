@@ -2,6 +2,7 @@ package com.soybeany.log.collector.query.service;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
+import com.soybeany.log.collector.common.service.BaseScanService;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.FileParam;
@@ -133,14 +134,7 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
-        // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
-        LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
-        if (null == indexes) {
-            indexes = new LogIndexes(logCollectConfig, logFile);
-            context.msgList.add("“" + logFile.getName() + "”尚无有效磁盘索引(可触发refreshIndexes后重试)");
-        } else {
-            context.msgList.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
-        }
+        LogIndexes indexes = getQueryIndexes(logFile, context.msgList);
         QueryIndexes queryIndexes = QueryIndexes.getNew(logIndexService, indexes);
         context.indexesMap.put(logFile, indexes);
         // 设置待查询的范围
@@ -165,6 +159,38 @@ public class QueryResultService implements Closeable {
             context.queryRanges.put(logFile, intersectedRanges);
         }
         return queryIndexes;
+    }
+
+    /**
+     * 查询用的索引单元：优先复用缓存(与刷新路径共享同一实例)，否则从磁盘恢复或新建。<br/>
+     * 内存仅持有单元元信息(扫描进度、临时包等)，索引数据仍在磁盘，不构成内存驻留。<br/>
+     * 并发flush若存在多实例场景，由DiskIndexStore的flush锁与meta重同步保证安全
+     */
+    private LogIndexes getQueryIndexes(File logFile, List<String> msgs) {
+        String unitKey = BaseScanService.getUnitKey(logFile);
+        LogIndexes indexes = null != indexesHolder ? indexesHolder.get(unitKey) : null;
+        if (null != indexes) {
+            try {
+                indexes.check(logCollectConfig);
+                return indexes;
+            } catch (LogException e) {
+                if (null != indexesHolder) {
+                    indexesHolder.remove(unitKey);
+                }
+            }
+        }
+        // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
+        indexes = logIndexService.restoreFromDisk(logFile);
+        if (null == indexes) {
+            indexes = new LogIndexes(logCollectConfig, logFile);
+            msgs.add("“" + logFile.getName() + "”尚无有效磁盘索引(可触发refreshIndexes后重试)");
+        } else {
+            msgs.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
+        }
+        if (null != indexesHolder) {
+            indexesHolder.put(unitKey, indexes, logCollectConfig.indexRetainSec);
+        }
+        return indexes;
     }
 
     private FileRange getTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {

@@ -110,7 +110,10 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
         return null;
     }
 
-    private String getUnitKey(File logFile) {
+    /**
+     * 单元的缓存key(日志文件绝对路径的md5)，刷新与查询路径共用
+     */
+    public static String getUnitKey(File logFile) {
         try {
             return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
         } catch (Exception e) {

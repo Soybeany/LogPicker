@@ -86,64 +86,87 @@ public class LogCollectConfig implements Cloneable {
 
     public LogCollectConfig withLogCharset(String logCharset) {
         this.logCharset = logCharset;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withNoUidPlaceholder(String noUidPlaceholder) {
         this.noUidPlaceholder = noUidPlaceholder;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withTagsToIndex(Collection<String> tagsToIndex) {
         this.tagsToIndex.addAll(tagsToIndex);
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withMaxBytesGapToMerge(int maxBytesGapToMerge) {
         this.maxBytesGapToMerge = maxBytesGapToMerge;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withMaxLinesPerResultWithNoUid(int maxLinesPerResultWithNoUid) {
         this.maxLinesPerResultWithNoUid = maxLinesPerResultWithNoUid;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withDefaultMaxResultCount(int defaultMaxResultCount) {
         this.defaultMaxResultCount = defaultMaxResultCount;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withMaxFileIndexesRetain(int count) {
         this.maxFileIndexesRetain = count;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withMaxResultRetain(int count) {
         this.maxResultRetain = count;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withIndexRetainSec(int sec) {
         this.indexRetainSec = sec;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withResultRetainSec(int resultRetainSec) {
         this.resultRetainSec = resultRetainSec;
+        configMd5Cache = null;
         return this;
     }
 
     public LogCollectConfig withIndexSnapshotDir(String indexSnapshotDir) {
         this.indexSnapshotDir = indexSnapshotDir;
+        configMd5Cache = null;
         return this;
     }
 
+    /**
+     * 配置MD5缓存：配置构建完成后基本不变，避免每次校验都重算MD5；
+     * 各with*构建方法会主动失效缓存
+     */
+    private transient volatile String configMd5Cache;
+
     public String getConfigMd5() throws Exception {
-        return new Md5Calculator()
+        String cached = configMd5Cache;
+        if (null != cached) {
+            return cached;
+        }
+        String md5 = new Md5Calculator()
                 .with(logCharset).with(lineParsePattern).with(tagParsePattern).with(noUidPlaceholder)
                 .with(lineTimeFormat).with(lineTimeFormatter).with(tagsToIndex)
                 .calculate();
+        configMd5Cache = md5;
+        return md5;
     }
 
     @Override
