@@ -33,6 +33,10 @@ import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * @author Soybeany
@@ -54,6 +58,19 @@ public class QueryResultService implements Closeable {
      * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
      */
     private final QueryTempFileStore tempFileStore;
+    /**
+     * 查询触发的清扫节流间隔：60秒内不重复提交，避免并发请求重复清扫
+     */
+    private static final long SWEEP_MIN_INTERVAL_MS = 60 * 1000L;
+    /**
+     * 查询触发的清扫由单守护线程异步执行，请求线程只负责提交，不被清扫IO拖慢
+     */
+    private final ExecutorService sweepExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "logpicker-query-sweep");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicLong lastSweepAt = new AtomicLong();
 
     public QueryResultService(LogCollectConfig logCollectConfig, FileProvider fileProvider,
                               List<ModuleFactory> moduleFactories, RangeService rangeService,
@@ -74,6 +91,8 @@ public class QueryResultService implements Closeable {
     @Override
     public void close() throws IOException {
         fileProvider.close();
+        // 先停清扫线程，避免其与目录删除并发执行
+        sweepExecutor.shutdownNow();
         tempFileStore.close();
         if (null != indexesHolder) {
             indexesHolder.close();
@@ -131,6 +150,32 @@ public class QueryResultService implements Closeable {
     private static final long INDEX_SWEEP_STALE_MS = 60 * 60 * 1000L;
 
     /**
+     * 提交异步清扫任务(带节流)：60秒内只提交一次，并发的其余请求直接跳过。<br/>
+     * 清扫内容：过期的结果临时文件与死亡实例的孤儿目录
+     */
+    private void submitSweepQuietly() {
+        long now = System.currentTimeMillis();
+        long last = lastSweepAt.get();
+        if (now - last < SWEEP_MIN_INTERVAL_MS) {
+            return;
+        }
+        if (!lastSweepAt.compareAndSet(last, now)) {
+            return;
+        }
+        try {
+            sweepExecutor.execute(() -> {
+                try {
+                    tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
+                } catch (Exception ignored) {
+                    // 清扫失败不影响查询主流程，留给下次触发或定时器
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // 服务关闭中，无需清扫
+        }
+    }
+
+    /**
      * 汇总本次刷新涉及的索引目录并执行孤儿清扫：<br/>
      * 配置了快照目录时全局共用一个目录，否则为各日志文件同级的logpicker-index
      */
@@ -160,8 +205,8 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryResult getNewResult(Map<String, String[]> param) {
-        // 顺手清扫已被holder过期/逐出的结果临时文件
-        tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
+        // 异步清扫已被holder过期/逐出的结果临时文件与孤儿实例目录，不拖慢本次请求
+        submitSweepQuietly();
         QueryParam queryParam = new QueryParam(logCollectConfig, param);
         QueryContext context = new QueryContext(queryParam);
         List<Preprocessor> preprocessors = new LinkedList<>();
