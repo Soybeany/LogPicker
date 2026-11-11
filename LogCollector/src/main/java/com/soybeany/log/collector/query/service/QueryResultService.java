@@ -25,6 +25,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
@@ -32,6 +33,8 @@ import java.util.*;
  * @date 2021/1/7
  */
 public class QueryResultService implements Closeable {
+
+    private static final DateTimeFormatter INDEX_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final LogCollectConfig logCollectConfig;
     private final FileProvider fileProvider;
@@ -135,6 +138,8 @@ public class QueryResultService implements Closeable {
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
         LogIndexes indexes = getQueryIndexes(logFile, queryParam.isSyncScan(), context.msgList);
+        // 补充索引的时间范围与滞后信息，便于用户判断索引是否严重过期
+        addIndexInfoMsg(logFile, indexes, context.msgList);
         QueryIndexes queryIndexes = QueryIndexes.getNew(logIndexService, indexes);
         context.indexesMap.put(logFile, indexes);
         // 设置待查询的范围
@@ -220,6 +225,36 @@ public class QueryResultService implements Closeable {
         } finally {
             indexes.lock.unlock();
         }
+    }
+
+    /**
+     * 输出所用索引的时间范围与对文件的覆盖进度，便于用户判断索引是否严重过期
+     */
+    private void addIndexInfoMsg(File logFile, LogIndexes indexes, List<String> msgs) {
+        try {
+            indexes.lock.lock();
+            if (indexes.store.timeIndexEmpty()) {
+                msgs.add("“" + logFile.getName() + "”索引尚无时间数据");
+                return;
+            }
+            String from = TimeUtils.fromMillis(indexes.store.timeFirstKey()).format(INDEX_TIME_FORMATTER);
+            String to = TimeUtils.fromMillis(indexes.store.timeLastKey()).format(INDEX_TIME_FORMATTER);
+            long lagBytes = Math.max(0, logFile.length() - indexes.scannedBytes);
+            String lagDesc = lagBytes > 0 ? "滞后文件末尾" + toReadableSize(lagBytes) : "已覆盖至文件末尾";
+            msgs.add("“" + logFile.getName() + "”索引时间范围:" + from + " ~ " + to + "，" + lagDesc);
+        } finally {
+            indexes.lock.unlock();
+        }
+    }
+
+    private static String toReadableSize(long bytes) {
+        if (bytes >= 1024L * 1024) {
+            return String.format("%.1fMB", bytes / 1024.0 / 1024);
+        }
+        if (bytes >= 1024) {
+            return String.format("%.1fKB", bytes / 1024.0);
+        }
+        return bytes + "B";
     }
 
     private FileRange doGetTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
