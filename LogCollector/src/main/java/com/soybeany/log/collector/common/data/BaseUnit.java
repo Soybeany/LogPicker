@@ -5,7 +5,9 @@ import com.soybeany.log.core.model.LogPack;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.Serializable;
 import java.util.HashMap;
 import java.util.Map;
@@ -57,8 +59,8 @@ public class BaseUnit implements Serializable {
         }
     }
 
-    private static String readFirstLine(File file) {
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+    private static String readFirstLine(File file, String charset) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), charset))) {
             String line = reader.readLine();
             if (null == line || line.isEmpty()) {
                 throw new LogException("不支持对空白文件进行索引");
@@ -74,7 +76,8 @@ public class BaseUnit implements Serializable {
     public BaseUnit(LogCollectConfig logCollectConfig, File logFile) {
         this.logFile = logFile;
         this.configMd5 = getConfigMd5(logCollectConfig);
-        this.firstLineText = readFirstLine(logFile);
+        // 使用配置的日志字符集读取首行，避免与平台默认字符集不一致导致校验误判
+        this.firstLineText = readFirstLine(logFile, logCollectConfig.logCharset);
     }
 
     /**
@@ -88,7 +91,7 @@ public class BaseUnit implements Serializable {
         if (logFile.length() < scannedBytes) {
             throw new LogException("文件变小了");
         }
-        String curFirstLineText = readFirstLine(logFile);
+        String curFirstLineText = readFirstLine(logFile, logCollectConfig.logCharset);
         if (!firstLineText.equals(curFirstLineText)) {
             throw new LogException("文件内容发生了变更");
         }

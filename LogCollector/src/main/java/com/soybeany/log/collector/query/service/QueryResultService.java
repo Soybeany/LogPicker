@@ -150,6 +150,16 @@ public class QueryResultService implements Closeable {
     }
 
     private FileRange getTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
+        // 与扫描写入共用同一把锁，避免并发查询期间的读写冲突
+        try {
+            indexes.lock.lock();
+            return doGetTimeRange(indexes, fromTime, toTime);
+        } finally {
+            indexes.lock.unlock();
+        }
+    }
+
+    private FileRange doGetTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
         TreeMap<Long, Long> timeIndexMap = indexes.timeIndexMap;
         if (timeIndexMap.isEmpty()) {
             return FileRange.EMPTY;

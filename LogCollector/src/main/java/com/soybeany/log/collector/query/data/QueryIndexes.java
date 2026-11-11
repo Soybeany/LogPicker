@@ -50,11 +50,17 @@ public class QueryIndexes {
     }
 
     public boolean containUid(String uid) {
-        boolean isContain = logIndexes.uidRanges.containsKey(uid);
-        if (isContain) {
-            return true;
+        // 与扫描写入共用同一把锁，避免并发查询期间的读写冲突
+        try {
+            logIndexes.lock.lock();
+            boolean isContain = logIndexes.uidRanges.containsKey(uid);
+            if (isContain) {
+                return true;
+            }
+            return uidRanges.containsKey(uid);
+        } finally {
+            logIndexes.lock.unlock();
         }
-        return uidRanges.containsKey(uid);
     }
 
     public LinkedList<FileRange> getMergedRanges(RangeService service, String uid) {
@@ -64,7 +70,13 @@ public class QueryIndexes {
 
     public LinkedList<FileRange> getRanges(String uid) {
         LinkedList<FileRange> result = new LinkedList<>();
-        Optional.ofNullable(logIndexes.uidRanges.get(uid)).ifPresent(result::addAll);
+        // 与扫描写入共用同一把锁，避免并发查询期间的读写冲突
+        try {
+            logIndexes.lock.lock();
+            Optional.ofNullable(logIndexes.uidRanges.get(uid)).ifPresent(result::addAll);
+        } finally {
+            logIndexes.lock.unlock();
+        }
         Optional.ofNullable(uidRanges.get(uid)).ifPresent(result::addAll);
         return result;
     }
