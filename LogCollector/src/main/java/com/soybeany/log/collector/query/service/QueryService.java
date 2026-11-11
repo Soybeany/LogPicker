@@ -341,6 +341,11 @@ public class QueryService implements Closeable {
                 && result.context.uidTempMap.isEmpty()) {
             return;
         }
+        // 结果缓存关闭时无法续查，不再生成nextId，明确告知结果被截断
+        if (!queryResultService.isPagingSupported()) {
+            result.endReason = "结果缓存未开启(maxResultRetain≤0)，不支持分页续查，本次仅返回部分结果";
+            return;
+        }
         // 创建并绑定下一分页
         QueryResult nextResult = new QueryResult(result.context, result.indexesMap);
         result.nextId = nextResult.id;

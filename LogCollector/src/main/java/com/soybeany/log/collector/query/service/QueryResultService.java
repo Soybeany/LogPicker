@@ -77,6 +77,13 @@ public class QueryResultService implements Closeable {
         }
     }
 
+    /**
+     * 分页续查依赖结果缓存，缓存关闭(maxResultRetain≤0)时不可用
+     */
+    public boolean isPagingSupported() {
+        return null != resultHolder;
+    }
+
     public QueryResult getResult(Map<String, String[]> param) {
         QueryResult result = loadResultFromParam(param);
         // 若已有result，则直接使用
