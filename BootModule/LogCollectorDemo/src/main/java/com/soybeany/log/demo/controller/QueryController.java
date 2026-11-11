@@ -22,9 +22,12 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * @author Soybeany
@@ -42,7 +45,18 @@ public class QueryController {
     private final GsonLogExporter directReadLogExporter = new DirectReadLogExporter();
     private final GsonLogExporter packLogExporter = new PackLogExporter();
     private QueryService queryService;
+    /**
+     * 触发线程：仅按周期提交刷新任务，本身不执行扫描/清扫
+     */
     private ScheduledExecutorService refreshExecutor;
+    /**
+     * 工作线程：异步执行刷新(扫描+清扫)，避免长任务阻塞定时器触发
+     */
+    private ExecutorService refreshWorker;
+    /**
+     * 刷新进行中标记：上一轮未完成时跳过本轮触发，避免任务堆积
+     */
+    private final AtomicBoolean refreshing = new AtomicBoolean(false);
 
     @PostMapping(value = "/forDirectRead", produces = MediaType.APPLICATION_JSON_VALUE)
     public String forDirectRead(HttpServletRequest request) {
@@ -79,14 +93,19 @@ public class QueryController {
         LogCollectConfig config = appConfig.toLogCollectConfig();
         FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName);
         queryService = LogCollector.query(config).build(fileProvider);
-        // 按配置周期扫描最近N天的文件，增量写入磁盘索引(历史文件首次全量建索引后仅做增量检查)
+        // 按配置周期触发最近N天文件的增量扫描，由工作线程异步执行(历史文件首次全量建索引后仅做增量检查)
         if (appConfig.indexRefreshIntervalSec > 0) {
             refreshExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "log-index-refresh");
+                Thread thread = new Thread(runnable, "log-index-refresh-timer");
                 thread.setDaemon(true);
                 return thread;
             });
-            refreshExecutor.scheduleWithFixedDelay(this::refreshQuietly,
+            refreshWorker = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "log-index-refresh-worker");
+                thread.setDaemon(true);
+                return thread;
+            });
+            refreshExecutor.scheduleWithFixedDelay(this::triggerRefreshQuietly,
                     appConfig.indexRefreshIntervalSec, appConfig.indexRefreshIntervalSec, TimeUnit.SECONDS);
         }
     }
@@ -98,11 +117,26 @@ public class QueryController {
         return appConfig.indexRefreshDays > 0 ? appConfig.indexRefreshDays : 3;
     }
 
-    private void refreshQuietly() {
+    /**
+     * 定时器只负责触发：刷新任务(含清扫)提交到独立工作线程异步执行。<br/>
+     * 上一轮刷新尚未完成时跳过本轮触发，既不阻塞定时器，也不会任务堆积
+     */
+    private void triggerRefreshQuietly() {
+        if (!refreshing.compareAndSet(false, true)) {
+            return; // 上一轮仍在进行，本轮跳过
+        }
         try {
-            queryService.refreshIndexes(resolveRefreshDays());
-        } catch (Exception e) {
-            LOG.warn("索引定时刷新失败: {}", e.getMessage());
+            refreshWorker.execute(() -> {
+                try {
+                    queryService.refreshIndexes(resolveRefreshDays());
+                } catch (Exception e) {
+                    LOG.warn("索引定时刷新失败: {}", e.getMessage());
+                } finally {
+                    refreshing.set(false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            refreshing.set(false); // 服务关闭中，标记复位
         }
     }
 
@@ -110,6 +144,9 @@ public class QueryController {
     private void onDestroy() throws IOException {
         if (null != refreshExecutor) {
             refreshExecutor.shutdownNow();
+        }
+        if (null != refreshWorker) {
+            refreshWorker.shutdownNow();
         }
         queryService.close();
     }
