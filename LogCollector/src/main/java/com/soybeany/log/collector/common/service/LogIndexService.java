@@ -70,17 +70,34 @@ public class LogIndexService extends BaseScanService<LogIndexes> {
     }
 
     @Override
+    protected LogIndexes onLoadSnapshot(LogCollectConfig logCollectConfig, File logFile) {
+        return LogIndexes.restore(logCollectConfig, logFile);
+    }
+
+    @Override
     public void onHandleLogLine(LogIndexes indexes, LogLineHolder holder) {
-        indexTime(indexes, holder.fromByte, holder.logLine);
+        indexes.store.indexTime(indexTimeMillis(holder.logLine), holder.fromByte);
     }
 
     @Override
     public void onHandleLogPack(LogIndexes indexes, LogPack logPack) {
-        indexTagAndUid(indexes.uidRanges, indexes.tagUidMap, logPack, true);
+        for (LogTag tag : logPack.tags) {
+            if (logCollectConfig.tagsToIndex.contains(tag.key)) {
+                indexes.store.indexTag(tag.key, tag.value, tag.uid);
+            }
+        }
+        indexes.store.indexUidRanges(rangeService, logPack.uid, logPack.ranges);
     }
 
     public LogIndexes updateAndGetIndexes(MsgRecorder recorder, IDataHolder<LogIndexes> unitHolder, File file) throws IOException {
         return updateAndGetUnit("索引", recorder, unitHolder, file);
+    }
+
+    /**
+     * 只读方式从磁盘恢复索引单元，无有效磁盘索引时返回null
+     */
+    public LogIndexes restoreFromDisk(File file) {
+        return LogIndexes.restore(logCollectConfig, file);
     }
 
     public void indexTagAndUid(Map<String, LinkedList<FileRange>> uidRanges, Map<String, Map<String, Set<String>>> tagUidMap, LogPack logPack, boolean append) {
@@ -115,11 +132,7 @@ public class LogIndexService extends BaseScanService<LogIndexes> {
         }
     }
 
-    private void indexTime(LogIndexes indexes, long fromByte, LogLine logLine) {
-        indexes.timeIndexMap.putIfAbsent(getModifiedMillis(logLine), fromByte);
-    }
-
-    private long getModifiedMillis(LogLine logLine) {
+    private long indexTimeMillis(LogLine logLine) {
         return TimeUtils.toMillis(logLine.time) / 1000 * 1000;
     }
 

@@ -59,7 +59,7 @@ public class BaseUnit implements Serializable {
         }
     }
 
-    private static String readFirstLine(File file, String charset) {
+    public static String readFirstLine(File file, String charset) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), charset))) {
             String line = reader.readLine();
             if (null == line || line.isEmpty()) {

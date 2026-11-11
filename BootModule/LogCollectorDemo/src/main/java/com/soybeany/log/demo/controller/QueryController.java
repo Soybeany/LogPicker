@@ -22,6 +22,9 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * @author Soybeany
@@ -31,12 +34,15 @@ import java.io.IOException;
 @RequestMapping("/query")
 public class QueryController {
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(QueryController.class);
+
     @Autowired
     private AppConfig appConfig;
 
     private final GsonLogExporter directReadLogExporter = new DirectReadLogExporter();
     private final GsonLogExporter packLogExporter = new PackLogExporter();
     private QueryService queryService;
+    private ScheduledExecutorService refreshExecutor;
 
     @PostMapping(value = "/forDirectRead", produces = MediaType.APPLICATION_JSON_VALUE)
     public String forDirectRead(HttpServletRequest request) {
@@ -59,15 +65,45 @@ public class QueryController {
                 .build();
     }
 
+    /**
+     * 手动触发索引刷新(定时器之外的用户入口)
+     */
+    @PostMapping("/refreshIndexes")
+    public String refreshIndexes() {
+        queryService.refreshIndexes();
+        return "索引刷新完成";
+    }
+
     @PostConstruct
     private void onInit() {
         LogCollectConfig config = appConfig.toLogCollectConfig();
         FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName);
         queryService = LogCollector.query(config).build(fileProvider);
+        // 按配置周期扫描增量写入磁盘索引
+        if (appConfig.indexRefreshIntervalSec > 0) {
+            refreshExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "log-index-refresh");
+                thread.setDaemon(true);
+                return thread;
+            });
+            refreshExecutor.scheduleWithFixedDelay(this::refreshQuietly,
+                    appConfig.indexRefreshIntervalSec, appConfig.indexRefreshIntervalSec, TimeUnit.SECONDS);
+        }
+    }
+
+    private void refreshQuietly() {
+        try {
+            queryService.refreshIndexes();
+        } catch (Exception e) {
+            LOG.warn("索引定时刷新失败: {}", e.getMessage());
+        }
     }
 
     @PreDestroy
     private void onDestroy() throws IOException {
+        if (null != refreshExecutor) {
+            refreshExecutor.shutdownNow();
+        }
         queryService.close();
     }
 

@@ -81,7 +81,8 @@ public class SimpleLogLineLoader implements ILogLineLoader {
     @Override
     public boolean loadNextLogLine(LogLineHolder resultHolder) throws IOException {
         while (true) {
-            String line = raf.readLine();
+            // 使用自实现的readLine，新JDK(如25)内置readLine/readFully会绕过缓冲类的read()导致读取错误
+            String line = readLineWithBuffer(raf);
             // 若没有读到新的行，则直接返回
             if (null == line) {
                 return popLastLogLine(resultHolder);
@@ -131,6 +132,39 @@ public class SimpleLogLineLoader implements ILogLineLoader {
     }
 
     // ********************内部方法********************
+
+    /**
+     * 基于单字节read()实现的readLine，行为与JDK的RandomAccessFile.readLine一致，
+     * 但不依赖JDK内部实现(新JDK中readLine不再经由可覆写的read())，兼容BufferedRandomAccessFile
+     */
+    private static String readLineWithBuffer(RandomAccessFile raf) throws IOException {
+        StringBuilder input = new StringBuilder();
+        int c = -1;
+        boolean eol = false;
+        while (!eol) {
+            c = raf.read();
+            switch (c) {
+                case -1:
+                case '\n':
+                    eol = true;
+                    break;
+                case '\r':
+                    eol = true;
+                    long cur = raf.getFilePointer();
+                    if (raf.read() != '\n') {
+                        raf.seek(cur);
+                    }
+                    break;
+                default:
+                    input.append((char) c);
+                    break;
+            }
+        }
+        if (-1 == c && 0 == input.length()) {
+            return null;
+        }
+        return input.toString();
+    }
 
     private void updateLastHolderAndNextFrom(long toByte, LogLine logLine) {
         lastLogLineHolder.update(nextFromByte, toByte, logLine);

@@ -1,35 +1,49 @@
 package com.soybeany.log.collector.common.data;
 
-import com.soybeany.log.core.model.FileRange;
+import com.soybeany.log.collector.common.service.DiskIndexStore;
 
 import java.io.File;
-import java.util.*;
 
 /**
+ * 索引单元：索引数据持久化在DiskIndexStore(磁盘)中，内存不保留索引数据，
+ * 仅持有store引用、扫描进度与跨扫描的临时记录。
+ *
  * @author Soybeany
  * @date 2021/1/14
  */
 public class LogIndexes extends BaseUnit {
 
     /**
-     * 使用uid作为key，存放该uid出现的模糊范围(包含但不全是)
+     * 磁盘索引存储
      */
-    public final Map<String, LinkedList<FileRange>> uidRanges = new HashMap<>();
-
-    /**
-     * 时间下标索引(开始时间使用匹配的值；结束时间使用匹配的下一值，若无则使用文件大小值)
-     */
-    public final TreeMap<Long, Long> timeIndexMap = new TreeMap<>();
-
-    /**
-     * 自定义标签索引，第一个key为tagName，第二个key为tagValue，value为uid集合
-     */
-    public final Map<String, Map<String, Set<String>>> tagUidMap = new HashMap<>();
-
-    // ********************普通方法区********************
+    public final DiskIndexStore store;
 
     public LogIndexes(LogCollectConfig logCollectConfig, File logFile) {
         super(logCollectConfig, logFile);
+        this.store = DiskIndexStore.createNew(logCollectConfig, logFile);
+    }
+
+    LogIndexes(LogCollectConfig logCollectConfig, File logFile, DiskIndexStore store) {
+        super(logCollectConfig, logFile);
+        this.store = store;
+    }
+
+    /**
+     * 从磁盘恢复索引单元，失效时返回null
+     */
+    public static LogIndexes restore(LogCollectConfig logCollectConfig, File logFile) {
+        DiskIndexStore store = DiskIndexStore.restore(logCollectConfig, logFile);
+        if (null == store) {
+            return null;
+        }
+        LogIndexes indexes = new LogIndexes(logCollectConfig, logFile, store);
+        indexes.scannedBytes = store.getScannedBytes();
+        indexes.uidTempMap.putAll(store.getUidTempMap());
+        return indexes;
+    }
+
+    public boolean hasUid(String uid) {
+        return store.containUid(uid);
     }
 
 }

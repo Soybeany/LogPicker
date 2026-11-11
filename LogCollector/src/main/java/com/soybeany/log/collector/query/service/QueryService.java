@@ -5,6 +5,7 @@ import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.model.loader.LogPackLoader;
 import com.soybeany.log.collector.common.model.loader.RangesLogLineLoader;
 import com.soybeany.log.collector.common.service.RangeService;
+import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.QueryContext;
 import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
@@ -72,6 +73,22 @@ public class QueryService implements Closeable {
             result.unlock();
         }
         return logExporter.export(result);
+    }
+
+    /**
+     * 扫描当天日志文件的增量并写入磁盘索引(由用户或定时器触发)
+     */
+    public void refreshIndexes() {
+        FileParam param = new FileParam();
+        param.validateTime(); // 默认当天0点~当前时间
+        refreshIndexes(param);
+    }
+
+    /**
+     * 扫描指定文件范围内的日志增量并写入磁盘索引
+     */
+    public void refreshIndexes(FileParam param) {
+        queryResultService.refreshIndexes(param);
     }
 
     // ********************内部方法********************

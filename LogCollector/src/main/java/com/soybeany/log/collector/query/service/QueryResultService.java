@@ -4,6 +4,7 @@ import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
+import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.QueryContext;
 import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
@@ -82,6 +83,17 @@ public class QueryResultService implements Closeable {
         return getNewResult(param);
     }
 
+    /**
+     * 扫描指定文件范围内的日志增量并写入磁盘索引，完成后释放相关内存。<br/>
+     * 由用户或定时器触发，查询路径不执行扫描。
+     */
+    public void refreshIndexes(FileParam param) {
+        for (File logFile : fileProvider.onGetFiles(param)) {
+            // 增量在updateAndGet内部flush进磁盘索引，随后释放
+            scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
+        }
+    }
+
     // ****************************************内部方法****************************************
 
     private QueryResult loadResultFromParam(Map<String, String[]> param) {
@@ -121,8 +133,14 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
-        // 更新索引，并创建查询索引
-        LogIndexes indexes = scanService.updateAndGet(context.msgList::add, indexesHolder, logFile);
+        // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
+        LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
+        if (null == indexes) {
+            indexes = new LogIndexes(logCollectConfig, logFile);
+            context.msgList.add("“" + logFile.getName() + "”尚无有效磁盘索引(可触发refreshIndexes后重试)");
+        } else {
+            context.msgList.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
+        }
         QueryIndexes queryIndexes = QueryIndexes.getNew(logIndexService, indexes);
         context.indexesMap.put(logFile, indexes);
         // 设置待查询的范围
@@ -160,23 +178,23 @@ public class QueryResultService implements Closeable {
     }
 
     private FileRange doGetTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
-        TreeMap<Long, Long> timeIndexMap = indexes.timeIndexMap;
-        if (timeIndexMap.isEmpty()) {
+        if (indexes.store.timeIndexEmpty()) {
             return FileRange.EMPTY;
         }
         // 是否为极端位置
-        Long firstTime = timeIndexMap.firstKey();
-        Long lastTime = timeIndexMap.lastKey();
+        Long firstTime = indexes.store.timeFirstKey();
+        Long lastTime = indexes.store.timeLastKey();
         Long fTime = TimeUtils.toMillis(fromTime);
         Long tTime = TimeUtils.toMillis(toTime);
         if (tTime.compareTo(firstTime) < 0 || fTime.compareTo(lastTime) > 0) {
             return FileRange.EMPTY;
         }
         // 正常合并
-        long startByte = Optional.ofNullable(timeIndexMap.ceilingEntry(fTime))
-                .map(Map.Entry::getValue).orElseThrow(() -> new LogException("不可能的开始时间"));
-        long endByte = Optional.ofNullable(timeIndexMap.ceilingEntry(tTime))
-                .map(Map.Entry::getValue).orElse(indexes.scannedBytes);
+        Long startByte = indexes.store.timeCeiling(fTime);
+        if (null == startByte) {
+            throw new LogException("不可能的开始时间");
+        }
+        Long endByte = Optional.ofNullable(indexes.store.timeCeiling(tTime)).orElse(indexes.scannedBytes);
         return new FileRange(startByte, endByte);
     }
 }

@@ -71,6 +71,10 @@ public class LogCollectConfig implements Cloneable {
      * 查询结果保留的时间
      */
     public int resultRetainSec = 300;
+    /**
+     * 索引快照的存放目录；不配置时默认使用日志文件同级的 logpicker-index 目录
+     */
+    public String indexSnapshotDir;
 
     public LogCollectConfig(String lineParseRegex, String tagParseRegex,
                             String lineTimeFormat) {
@@ -127,6 +131,11 @@ public class LogCollectConfig implements Cloneable {
 
     public LogCollectConfig withResultRetainSec(int resultRetainSec) {
         this.resultRetainSec = resultRetainSec;
+        return this;
+    }
+
+    public LogCollectConfig withIndexSnapshotDir(String indexSnapshotDir) {
+        this.indexSnapshotDir = indexSnapshotDir;
         return this;
     }
 

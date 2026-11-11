@@ -3,6 +3,7 @@ package com.soybeany.log.collector.common.service;
 import com.soybeany.config.BDCipherUtils;
 import com.soybeany.log.collector.common.data.BaseUnit;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
+import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.model.MsgRecorder;
 import com.soybeany.log.collector.common.model.loader.ILogLineLoader;
 import com.soybeany.log.collector.common.model.loader.LogPackLoader;
@@ -49,6 +50,16 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
                 }
                 unit.scannedBytes = lineLoader.getReadPointer();
             }
+            // 扫描完成后将增量归并进磁盘索引，随后释放增量内存
+            if (unit instanceof LogIndexes) {
+                LogIndexes indexes = (LogIndexes) unit;
+                try {
+                    indexes.store.flush(unit.scannedBytes, indexes.firstLineText, unit.uidTempMap);
+                } catch (Exception e) {
+                    // 写入失败不影响本次查询流程，下次扫描会重试
+                    recorder.write("“" + file.getName() + "”的" + unitDesc + "写入磁盘索引失败:" + e.getMessage());
+                }
+            }
             long spendTime = System.currentTimeMillis() - startTime;
             recorder.write("“" + file.getName() + "”的" + unitDesc + "已更新(" + startByte + "~" + unit.scannedBytes + ")，耗时" + spendTime + "ms");
             return unit;
@@ -59,7 +70,10 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
 
     // ***********************内部方法****************************
 
-    private Unit getUnit(String unitDesc, MsgRecorder recorder, IDataHolder<Unit> unitHolder, File file) {
+    /**
+     * synchronized保证同一文件的并发查询不会各自创建索引（避免范围重复），也避免并发写同一快照
+     */
+    private synchronized Unit getUnit(String unitDesc, MsgRecorder recorder, IDataHolder<Unit> unitHolder, File file) {
         String unitKey = getUnitKey(file);
         Unit unit = null != unitHolder ? unitHolder.get(unitKey) : null;
         try {
@@ -70,11 +84,26 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
         } catch (LogException e) {
             recorder.write("重新创建“" + file.getName() + "”的" + unitDesc + "(" + e.getMessage() + ")");
         }
-        unit = onGetNewUnit(logCollectConfig, file);
+        // 尝试从磁盘索引恢复，避免全量扫描
+        Unit snapshotUnit = onLoadSnapshot(logCollectConfig, file);
+        if (null != snapshotUnit) {
+            recorder.write("“" + file.getName() + "”的" + unitDesc + "已从磁盘索引恢复(扫描位置:" + snapshotUnit.scannedBytes + ")");
+            unit = snapshotUnit;
+        }
+        if (null == unit) {
+            unit = onGetNewUnit(logCollectConfig, file);
+        }
         if (null != unitHolder) {
             unitHolder.put(unitKey, unit, logCollectConfig.indexRetainSec);
         }
         return unit;
+    }
+
+    /**
+     * 从磁盘快照恢复unit，仅支持快照的子类覆写，默认返回null
+     */
+    protected Unit onLoadSnapshot(LogCollectConfig config, File file) {
+        return null;
     }
 
     private String getUnitKey(File logFile) {

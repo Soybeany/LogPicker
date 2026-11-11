@@ -42,7 +42,7 @@ public class QueryIndexes {
     public void forEach(String tagKey, BiConsumer<String, Set<String>> consumer) {
         try {
             logIndexes.lock.lock();
-            forEach(logIndexes.tagUidMap, tagKey, consumer);
+            logIndexes.store.forEachTag(tagKey, consumer);
             forEach(tagUidMap, tagKey, consumer);
         } finally {
             logIndexes.lock.unlock();
@@ -53,7 +53,7 @@ public class QueryIndexes {
         // 与扫描写入共用同一把锁，避免并发查询期间的读写冲突
         try {
             logIndexes.lock.lock();
-            boolean isContain = logIndexes.uidRanges.containsKey(uid);
+            boolean isContain = logIndexes.store.containUid(uid);
             if (isContain) {
                 return true;
             }
@@ -73,7 +73,10 @@ public class QueryIndexes {
         // 与扫描写入共用同一把锁，避免并发查询期间的读写冲突
         try {
             logIndexes.lock.lock();
-            Optional.ofNullable(logIndexes.uidRanges.get(uid)).ifPresent(result::addAll);
+            LinkedList<FileRange> storeRanges = logIndexes.store.getUidRanges(uid);
+            if (null != storeRanges) {
+                result.addAll(storeRanges);
+            }
         } finally {
             logIndexes.lock.unlock();
         }

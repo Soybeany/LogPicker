@@ -37,3 +37,5 @@ config:
   max-lines-per-result-with-no-uid: 20
   # 查询结果保留的时间
   result-retain-sec: 10
+  # 磁盘索引的定时刷新间隔(秒)，0表示关闭；由定时器扫描增量写入磁盘索引，查询路径不实时扫描
+  index-refresh-interval-sec: 30

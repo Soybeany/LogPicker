@@ -29,6 +29,8 @@ public class AppConfig {
     public int maxLinesPerResultWithNoUid;
     public int defaultMaxResultCount;
     public int resultRetainSec;
+    public String indexSnapshotDir;
+    public int indexRefreshIntervalSec;
 
     // ********************设置方法********************
 
@@ -84,6 +86,14 @@ public class AppConfig {
         this.resultRetainSec = resultRetainSec;
     }
 
+    public void setIndexSnapshotDir(String indexSnapshotDir) {
+        this.indexSnapshotDir = indexSnapshotDir;
+    }
+
+    public void setIndexRefreshIntervalSec(int indexRefreshIntervalSec) {
+        this.indexRefreshIntervalSec = indexRefreshIntervalSec;
+    }
+
     // ********************自定义方法********************
 
     public LogCollectConfig toLogCollectConfig() {
@@ -94,7 +104,8 @@ public class AppConfig {
                 .withMaxBytesGapToMerge(maxBytesGapToMerge)
                 .withMaxLinesPerResultWithNoUid(maxLinesPerResultWithNoUid)
                 .withDefaultMaxResultCount(defaultMaxResultCount)
-                .withResultRetainSec(resultRetainSec);
+                .withResultRetainSec(resultRetainSec)
+                .withIndexSnapshotDir(indexSnapshotDir);
     }
 
 }
