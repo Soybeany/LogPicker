@@ -23,6 +23,9 @@ import com.soybeany.util.file.BdFileUtils;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
@@ -79,8 +82,23 @@ public class QueryService implements Closeable {
      * 扫描当天日志文件的增量并写入磁盘索引(由用户或定时器触发)
      */
     public void refreshIndexes() {
+        refreshIndexes(1);
+    }
+
+    /**
+     * 扫描最近N天日志文件的增量并写入磁盘索引(由用户或定时器触发)。<br/>
+     * 历史文件首次会全量建索引，此后每次刷新仅做增量检查(no-op成本极低)，<br/>
+     * 窗口拉宽后可使跨天查询直接命中磁盘索引
+     */
+    public void refreshIndexes(int recentDays) {
+        if (recentDays < 1) {
+            throw new LogException("recentDays至少为1");
+        }
         FileParam param = new FileParam();
-        param.validateTime(); // 默认当天0点~当前时间
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        param.setFromTime(LocalDate.now().minusDays(recentDays - 1).atStartOfDay().format(formatter), false);
+        param.setToTime(LocalDateTime.now().format(formatter), false);
+        param.validateTime();
         refreshIndexes(param);
     }
 

@@ -66,11 +66,11 @@ public class QueryController {
     }
 
     /**
-     * 手动触发索引刷新(定时器之外的用户入口)
+     * 手动触发索引刷新(定时器之外的用户入口)，覆盖最近N天的文件
      */
     @PostMapping("/refreshIndexes")
     public String refreshIndexes() {
-        queryService.refreshIndexes();
+        queryService.refreshIndexes(resolveRefreshDays());
         return "索引刷新完成";
     }
 
@@ -79,7 +79,7 @@ public class QueryController {
         LogCollectConfig config = appConfig.toLogCollectConfig();
         FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName);
         queryService = LogCollector.query(config).build(fileProvider);
-        // 按配置周期扫描增量写入磁盘索引
+        // 按配置周期扫描最近N天的文件，增量写入磁盘索引(历史文件首次全量建索引后仅做增量检查)
         if (appConfig.indexRefreshIntervalSec > 0) {
             refreshExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "log-index-refresh");
@@ -91,9 +91,16 @@ public class QueryController {
         }
     }
 
+    /**
+     * 定时/手动刷新覆盖的天数，未配置时默认3天
+     */
+    private int resolveRefreshDays() {
+        return appConfig.indexRefreshDays > 0 ? appConfig.indexRefreshDays : 3;
+    }
+
     private void refreshQuietly() {
         try {
-            queryService.refreshIndexes();
+            queryService.refreshIndexes(resolveRefreshDays());
         } catch (Exception e) {
             LOG.warn("索引定时刷新失败: {}", e.getMessage());
         }

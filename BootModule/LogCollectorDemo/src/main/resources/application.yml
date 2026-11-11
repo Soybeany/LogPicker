@@ -39,3 +39,5 @@ config:
   result-retain-sec: 10
   # 磁盘索引的定时刷新间隔(秒)，0表示关闭；由定时器扫描增量写入磁盘索引，查询路径不实时扫描
   index-refresh-interval-sec: 30
+  # 定时刷新覆盖最近N天的文件(含历史文件)，历史文件首次全量建索引后刷新仅做增量检查
+  index-refresh-days: 3

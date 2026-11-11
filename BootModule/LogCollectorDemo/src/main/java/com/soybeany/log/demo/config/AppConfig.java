@@ -31,6 +31,7 @@ public class AppConfig {
     public int resultRetainSec;
     public String indexSnapshotDir;
     public int indexRefreshIntervalSec;
+    public int indexRefreshDays;
 
     // ********************设置方法********************
 
@@ -92,6 +93,10 @@ public class AppConfig {
 
     public void setIndexRefreshIntervalSec(int indexRefreshIntervalSec) {
         this.indexRefreshIntervalSec = indexRefreshIntervalSec;
+    }
+
+    public void setIndexRefreshDays(int indexRefreshDays) {
+        this.indexRefreshDays = indexRefreshDays;
     }
 
     // ********************自定义方法********************

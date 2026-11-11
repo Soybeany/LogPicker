@@ -18,6 +18,7 @@ public class QueryParam {
     private static final String P_KEY_COUNT_LIMIT = "countLimit";
     private static final String P_KEY_LOG_FILES = "logFiles";
     private static final String P_KEY_UID_LIST = "uidList";
+    private static final String P_KEY_SYNC_SCAN = "syncScan";
 
     private final Map<String, Map<String, String[]>> params = new HashMap<>();
     private final LogCollectConfig logCollectConfig;
@@ -25,6 +26,10 @@ public class QueryParam {
     private Integer countLimit;
     private final FileParam fileParam = new FileParam();
     private final LinkedHashSet<String> uidSet = new LinkedHashSet<>();
+    /**
+     * 查询时是否同步补扫增量(含历史文件首次建索引)，默认false走只读磁盘索引
+     */
+    private boolean syncScan;
 
     public static String getResultId(Map<String, String[]> param) {
         return getSingleValue(param.get(Constants.PARAM_RESULT_ID));
@@ -85,6 +90,10 @@ public class QueryParam {
         return uidSet;
     }
 
+    public boolean isSyncScan() {
+        return syncScan;
+    }
+
     public Map<String, String[]> getParams(String prefix) {
         return Optional.ofNullable(params.get(prefix)).orElse(Collections.emptyMap());
     }
@@ -115,6 +124,9 @@ public class QueryParam {
                 break;
             case P_KEY_UID_LIST:
                 parseAndAddUidList(value);
+                break;
+            case P_KEY_SYNC_SCAN:
+                syncScan = Boolean.parseBoolean(value);
                 break;
             default:
         }
