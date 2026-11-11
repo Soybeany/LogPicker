@@ -50,13 +50,21 @@ public class QueryController {
      */
     private ScheduledExecutorService refreshExecutor;
     /**
-     * 工作线程：异步执行刷新(扫描+清扫)，避免长任务阻塞定时器触发
+     * 工作线程：异步执行索引扫描，避免长任务阻塞定时器触发
      */
     private ExecutorService refreshWorker;
     /**
-     * 刷新进行中标记：上一轮未完成时跳过本轮触发，避免任务堆积
+     * 清扫工作线程：与扫描线程相互独立，清扫节奏不被长扫描阻塞
+     */
+    private ExecutorService sweepWorker;
+    /**
+     * 扫描进行中标记：上一轮未完成时跳过本轮触发，避免任务堆积
      */
     private final AtomicBoolean refreshing = new AtomicBoolean(false);
+    /**
+     * 清扫进行中标记：同上，清扫任务防堆积
+     */
+    private final AtomicBoolean sweeping = new AtomicBoolean(false);
 
     @PostMapping(value = "/forDirectRead", produces = MediaType.APPLICATION_JSON_VALUE)
     public String forDirectRead(HttpServletRequest request) {
@@ -80,10 +88,11 @@ public class QueryController {
     }
 
     /**
-     * 手动触发索引刷新(定时器之外的用户入口)，覆盖最近N天的文件
+     * 手动触发索引刷新(定时器之外的用户入口)，覆盖最近N天的文件，顺带清扫临时文件
      */
     @PostMapping("/refreshIndexes")
     public String refreshIndexes() {
+        queryService.sweepFiles(resolveRefreshDays());
         queryService.refreshIndexes(resolveRefreshDays());
         return "索引刷新完成";
     }
@@ -93,7 +102,7 @@ public class QueryController {
         LogCollectConfig config = appConfig.toLogCollectConfig();
         FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName);
         queryService = LogCollector.query(config).build(fileProvider);
-        // 按配置周期触发最近N天文件的增量扫描，由工作线程异步执行(历史文件首次全量建索引后仅做增量检查)
+        // 按配置周期触发最近N天文件的清扫与增量扫描，两者分别投递到独立工作线程异步执行
         if (appConfig.indexRefreshIntervalSec > 0) {
             refreshExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "log-index-refresh-timer");
@@ -102,6 +111,11 @@ public class QueryController {
             });
             refreshWorker = Executors.newSingleThreadExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "log-index-refresh-worker");
+                thread.setDaemon(true);
+                return thread;
+            });
+            sweepWorker = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "log-index-sweep-worker");
                 thread.setDaemon(true);
                 return thread;
             });
@@ -118,25 +132,41 @@ public class QueryController {
     }
 
     /**
-     * 定时器只负责触发：刷新任务(含清扫)提交到独立工作线程异步执行。<br/>
-     * 上一轮刷新尚未完成时跳过本轮触发，既不阻塞定时器，也不会任务堆积
+     * 定时器只负责触发：清扫与扫描分别提交到各自的独立工作线程并行执行。<br/>
+     * 上一轮同类型任务尚未完成时跳过本轮触发，既不阻塞定时器，也不会任务堆积
      */
     private void triggerRefreshQuietly() {
-        if (!refreshing.compareAndSet(false, true)) {
-            return; // 上一轮仍在进行，本轮跳过
+        // 清扫任务：独立线程，不被长扫描阻塞
+        if (sweeping.compareAndSet(false, true)) {
+            try {
+                sweepWorker.execute(() -> {
+                    try {
+                        queryService.sweepFiles(resolveRefreshDays());
+                    } catch (Exception e) {
+                        LOG.warn("临时文件定时清扫失败: {}", e.getMessage());
+                    } finally {
+                        sweeping.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                sweeping.set(false); // 服务关闭中，标记复位
+            }
         }
-        try {
-            refreshWorker.execute(() -> {
-                try {
-                    queryService.refreshIndexes(resolveRefreshDays());
-                } catch (Exception e) {
-                    LOG.warn("索引定时刷新失败: {}", e.getMessage());
-                } finally {
-                    refreshing.set(false);
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            refreshing.set(false); // 服务关闭中，标记复位
+        // 扫描任务：独立线程，上一轮未完成则跳过
+        if (refreshing.compareAndSet(false, true)) {
+            try {
+                refreshWorker.execute(() -> {
+                    try {
+                        queryService.refreshIndexes(resolveRefreshDays());
+                    } catch (Exception e) {
+                        LOG.warn("索引定时刷新失败: {}", e.getMessage());
+                    } finally {
+                        refreshing.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                refreshing.set(false); // 服务关闭中，标记复位
+            }
         }
     }
 
@@ -147,6 +177,9 @@ public class QueryController {
         }
         if (null != refreshWorker) {
             refreshWorker.shutdownNow();
+        }
+        if (null != sweepWorker) {
+            sweepWorker.shutdownNow();
         }
         queryService.close();
     }

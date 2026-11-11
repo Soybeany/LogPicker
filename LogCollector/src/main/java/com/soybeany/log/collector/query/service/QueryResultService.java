@@ -126,19 +126,32 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 扫描指定文件范围内的日志增量并写入磁盘索引，完成后释放相关内存。<br/>
-     * 由用户或定时器触发，查询路径不执行扫描。<br/>
-     * 每次刷新顺带清扫过期的查询结果临时文件与孤儿索引文件，保证临时文件可自动回收
+     * 扫描指定文件范围内的日志增量并写入磁盘索引(纯扫描，不含清扫)。<br/>
+     * 由用户或定时器触发，查询路径不执行扫描；清扫由sweepFiles独立承担，
+     * 两者可分别投递到不同工作线程并行执行
      */
     public void refreshIndexes(FileParam param) {
-        // 清扫过期/孤儿查询结果临时文件
-        tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
         List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
-        // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)
-        sweepIndexDirs(logFiles);
         for (File logFile : logFiles) {
             // 增量在updateAndGet内部flush进磁盘索引，随后释放
             scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
+        }
+    }
+
+    /**
+     * 清扫过期的查询结果临时文件与孤儿索引文件(幂等，可重复调用)。<br/>
+     * 与refreshIndexes相互独立，可并行执行：资源无交集，且索引清扫仅针对
+     * 超过阈值(1小时)的残留文件，不会误删并发flush正在写入的文件
+     */
+    public void sweepFiles(FileParam param) {
+        try {
+            // 清扫过期/孤儿查询结果临时文件
+            tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
+            // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)
+            List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+            sweepIndexDirs(logFiles);
+        } catch (Exception ignored) {
+            // 清扫失败不影响扫描与查询主流程
         }
     }
 

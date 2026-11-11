@@ -94,22 +94,45 @@ public class QueryService implements Closeable {
         if (recentDays < 1) {
             throw new LogException("recentDays至少为1");
         }
-        FileParam param = new FileParam();
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        param.setFromTime(LocalDate.now().minusDays(recentDays - 1).atStartOfDay().format(formatter), false);
-        param.setToTime(LocalDateTime.now().format(formatter), false);
-        param.validateTime();
-        refreshIndexes(param);
+        refreshIndexes(newRecentFileParam(recentDays));
     }
 
     /**
-     * 扫描指定文件范围内的日志增量并写入磁盘索引
+     * 扫描指定文件范围内的日志增量并写入磁盘索引(纯扫描，不含清扫)
      */
     public void refreshIndexes(FileParam param) {
         queryResultService.refreshIndexes(param);
     }
 
+    /**
+     * 清扫最近N天范围对应的过期临时文件(查询结果/分页状态)与孤儿索引文件。<br/>
+     * 与refreshIndexes相互独立，可分别投递到不同工作线程并行执行，<br/>
+     * 使清扫节奏不被长扫描阻塞
+     */
+    public void sweepFiles(int recentDays) {
+        if (recentDays < 1) {
+            throw new LogException("recentDays至少为1");
+        }
+        queryResultService.sweepFiles(newRecentFileParam(recentDays));
+    }
+
+    /**
+     * 清扫指定文件范围对应的过期临时文件与孤儿索引文件(幂等，可重复调用)
+     */
+    public void sweepFiles(FileParam param) {
+        queryResultService.sweepFiles(param);
+    }
+
     // ********************内部方法********************
+
+    private FileParam newRecentFileParam(int recentDays) {
+        FileParam param = new FileParam();
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        param.setFromTime(LocalDate.now().minusDays(recentDays - 1).atStartOfDay().format(formatter), false);
+        param.setToTime(LocalDateTime.now().format(formatter), false);
+        param.validateTime();
+        return param;
+    }
 
     private List<LogPack> queryLogPacks(QueryResult result) throws IOException {
         // 续查时从临时文件恢复上一页的跨页残留状态(仅当本页尚未计算过)
