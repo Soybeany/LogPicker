@@ -1,29 +1,71 @@
 # LogPicker(日志提取工具)
+
+### 版本说明
+
+当前 `master` 为「磁盘索引 + 临时文件自动清理」版本：索引由后台定时刷新预先构建并持久化到磁盘，
+查询接口默认只读磁盘索引，**不再在请求中实时建索引**；查询结果与分页状态落临时文件，定期自动清扫。
+
+本次改造尚未发布新的版本 tag（改造前最新 tag 为 `4.4.17`）。按 tag 依赖的项目需基于 `master`
+打新 tag 或依赖对应 commit；本地源码接入则重新 `mvn install` 即可。
+
 ### 接入指引
-* 在pom中引入依赖(版本号只作参考，请使用当前最新版本)
+
+* 在 pom 中引入依赖(版本号只作参考，请使用本次改造发布的新 tag / commit)
 	* 自定义仓库(必选)
-`<repository>
+	`<repository>
     <id>jitpack.io</id>
     <url>https://www.jitpack.io</url>
 </repository>`
 
 	* 核心模块（必选）
-`<dependency>
+	`<dependency>
 <groupId>com.github.Soybeany.LogPicker</groupId>
 <artifactId>LogCollector</artifactId>
-<version>4.3.15</version>
+<version>${logpicker.version}</version>
 </dependency>`
 
 	* 标签模块（可选）
-`<dependency>
+	`<dependency>
    <groupId>com.github.Soybeany.LogPicker</groupId>
    <artifactId>LogTagWriter</artifactId>
-   <version>4.3.15</version>
+   <version>${logpicker.version}</version>
 </dependency>`
 
-* 定义配置(下载源码后，每个属性有说明)
-* 在@PostConstruct时初始化并创建一个QueryService单例
-* 提供“查询日志”的api
-* 提供“帮助”的api
-* 标签模块继承TagWriteListener，可按需重写几个protect的方法
-* 调用“帮助”接口，查看使用说明，并开始日志查询
+* 定义配置(下载源码后，每个属性有说明)，需重点关注：
+	* `indexSnapshotDir`：磁盘索引目录；不配置时落在日志文件同级的 `logpicker-index/`，需可写且持久化
+	* `resultRetainSec`：查询结果保留秒数(滑动续期)，决定 `resultId` 有效期与临时文件清理阈值
+	* `index-refresh-interval-sec` / `index-refresh-days`：定时刷新间隔与覆盖天数(示例为 30 秒 / 3 天)
+* 在 `@PostConstruct` 中初始化并创建 **QueryService 单例**，并立即预热一次索引，否则首个查询会命中空索引：
+  ```java
+  queryService = LogCollector.query(config).build(fileProvider);
+  queryService.refreshIndexes(days);  // 扫描：增量写入磁盘索引
+  queryService.sweepFiles(days);      // 清扫：过期结果文件与孤儿索引
+  ```
+  历史文件首次全量建索引发生在刷新阶段，不会拖慢查询请求。
+* 配置定时器(**触发-执行分离**)：定时器线程只按周期打点，`refreshIndexes` 与 `sweepFiles`
+  分别提交到两个独立工作线程并行执行，各自用 `AtomicBoolean` CAS 防任务堆积。
+  完整装配参考 `BootModule/LogCollectorDemo/src/main/java/com/soybeany/log/demo/controller/QueryController.java`
+* 提供「查询日志」「帮助」api，并建议额外提供手动刷新入口 `POST /query/refreshIndexes`(先 sweepFiles 再 refreshIndexes)
+* 查询参数新增 `syncScan=true`：需要在本次请求内同步补扫增量时使用，默认 false(开启后该次请求会包含补扫耗时)
+* 在 `@PreDestroy` 中依次停止定时器与两个工作线程，并调用 `queryService.close()`(释放 holder、删除查询临时目录)
+* 标签模块继承 `TagWriteListener`，可按需重写几个 protected 方法
+* 调用「帮助」接口(`/query/help`)查看使用说明，并开始日志查询
+
+### 运行环境要求
+
+* 磁盘索引目录可写、有足够空间且需持久化(容器部署挂持久卷)；日志目录只读时必须显式配置 `indexSnapshotDir`
+* `java.io.tmpdir` 可写：查询结果/分页状态落在 `logpicker-query/`，过期或服务关闭时自动清理
+* 修改 `logCharset`、行/标签正则、`tagsToIndex` 会使磁盘索引按 configMd5 校验失效并全量重建
+
+### 从旧版本升级的注意点
+
+* `LogIndexes` 移除 `uidRanges` / `timeIndexMap` / `tagUidMap` 三个公开字段，
+  改用 `store.getUidRanges()` / `timeXxx()` / `forEachTag()` / `hasUid()`
+* `QueryResult.logPacks` 现为不可变的 `FileStoredLogPacks`(流式读取)，自定义 `LogExporter` 中不要对其 add/sort
+* `QueryService.refreshIndexes()` 现在是纯扫描，需另调 `sweepFiles()` 完成临时文件清理
+* 查询入口 `simpleQuery` / `simpleQueryWithMultiValueParam`、`FileProvider` 接口、`LogTagWriter` 标签模块无需改动
+
+### 说明文档
+
+`/query/help` 已同步到本版本：包含 `syncScan` 参数、索引时效信息(索引时间范围与滞后字节数)、
+定时刷新与临时文件清理说明。
