@@ -16,6 +16,7 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import javax.annotation.PostConstruct;
@@ -86,7 +87,9 @@ public class QueryController {
                 .defaultTimeSupports()
                 .addOthers("索引刷新与临时文件",
                         resolveRefreshScheduleDesc(),
-                        "手动刷新：POST /query/refreshIndexes 立即刷新最近N天的磁盘索引并顺带清扫临时文件",
+                        "手动刷新：POST /query/refreshIndexes?days=N 立即刷新最近N天的磁盘索引并顺带清扫临时文件(查更早的历史日志时调大N)",
+                        "超出定时刷新窗口的历史文件：查询时会登记到后台补建队列，下一轮定时刷新自动建索引；也可指定syncScan=true立即建索引",
+                        "跨天滚动：当天日志重命名为历史文件后，索引组会自动迁移到新文件名，无需全量重建",
                         "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
                         "磁盘索引目录：" + resolveIndexDirDesc(),
                         "查询结果临时文件：系统临时目录下的logpicker-query，页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
@@ -94,12 +97,14 @@ public class QueryController {
     }
 
     /**
-     * 手动触发索引刷新(定时器之外的用户入口)，覆盖最近N天的文件，顺带清扫临时文件
+     * 手动触发索引刷新(定时器之外的用户入口)：覆盖最近N天的文件，顺带清扫临时文件。<br/>
+     * days可指定更长历史范围(如查30天前的日志时传days=30)，不传则使用配置值
      */
     @PostMapping("/refreshIndexes")
-    public String refreshIndexes() {
-        queryService.sweepFiles(resolveRefreshDays());
-        queryService.refreshIndexes(resolveRefreshDays());
+    public String refreshIndexes(@RequestParam(required = false) Integer days) {
+        int recentDays = null != days && days > 0 ? days : resolveRefreshDays();
+        queryService.sweepFiles(recentDays);
+        queryService.refreshIndexes(recentDays);
         return "索引刷新完成";
     }
 

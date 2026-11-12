@@ -317,6 +317,52 @@ class DiskIndexStoreTest {
         assertTrue(freshFile.delete());
     }
 
+    @Test
+    void testIndexMigratedAfterRollingRename() throws Exception {
+        File a = newLogFile(INIT_LINES);
+        writeLines(a, APPEND_LINES, true);
+        scan(newService(), a);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), a);
+
+        // 模拟跨天滚动：当天文件a重命名为历史文件b，内容一字不变
+        File b = new File(dir, "test.log.2026-11-12.log");
+        assertTrue(a.renameTo(b), "模拟滚动重命名应成功");
+
+        LogIndexes restored = LogIndexes.restore(newConfig(LINE_REGEX), b);
+        assertNotNull(restored, "rename后应把旧索引组迁移到新文件名，避免全量重建");
+        assertEquals(b.length(), restored.scannedBytes, "扫描进度应完整保留");
+        assertTrue(restored.hasUid("u1"), "迁移后的索引应含完整uid索引");
+        assertEquals(5, restored.store.timeCount(), "迁移后的索引应含全部时间记录");
+        assertFalse(new File(indexDir, baseNameOf(a) + ".meta").exists(), "旧组meta应已被迁走");
+    }
+
+    @Test
+    void testMigrationWhenOldPathReoccupied() throws Exception {
+        File a = newLogFile(INIT_LINES);
+        writeLines(a, APPEND_LINES, true);
+        scan(newService(), a);
+        File b = new File(dir, "test.log.2026-11-12.log");
+        assertTrue(a.renameTo(b));
+        // logback滚动后新建同名当天文件
+        writeLines(a, new String[]{"2026-11-13 08:00:01 INFO t9 u9 {c}-TAG-border_start-"}, false);
+
+        assertNotNull(LogIndexes.restore(newConfig(LINE_REGEX), b), "旧路径被新文件占用时仍应迁移索引");
+        assertNull(LogIndexes.restore(newConfig(LINE_REGEX), a), "新建的当天文件不应命中旧索引");
+    }
+
+    @Test
+    void testNoMigrationOnContentMismatch() throws Exception {
+        File a = newLogFile(INIT_LINES);
+        writeLines(a, APPEND_LINES, true);
+        scan(newService(), a);
+        File b = new File(dir, "test.log.2026-11-12.log");
+        assertTrue(a.renameTo(b));
+        // 内容被覆盖(首行与长度都不同)，不应误认领旧索引
+        writeLines(b, new String[]{"2026-11-13 08:00:01 INFO t9 u9 {c}-TAG-border_start-"}, false);
+
+        assertNull(LogIndexes.restore(newConfig(LINE_REGEX), b), "内容不匹配时不应迁移旧索引");
+    }
+
     // ********************内部工具********************
 
     private static String[] concat(String[] a, String[] b) {

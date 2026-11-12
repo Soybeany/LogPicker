@@ -67,11 +67,20 @@ public class DiskIndexStore {
 
     /**
      * 从磁盘恢复索引，校验失败时清理文件并返回null。<br/>
+     * 目标文件名下无索引时，会尝试把"重命名前"的索引组迁移过来(跨天滚动场景)。<br/>
      * 校验过程会读取日志首行，结果一并返回，供调用方避免重复IO
      */
     public static RestoreResult restore(LogCollectConfig config, File logFile) {
-        File metaFile = new File(getBaseFile(config, logFile) + META_SUFFIX);
-        if (!metaFile.isFile()) {
+        String base = getBaseFile(config, logFile);
+        File metaFile = new File(base + META_SUFFIX);
+        String firstLineText;
+        try {
+            // 首行只读一次：迁移匹配、校验与构造共用
+            firstLineText = BaseUnit.readFirstLine(logFile, config.logCharset);
+        } catch (Exception e) {
+            return null; // 空文件或读取失败，无法校验也无法迁移
+        }
+        if (!metaFile.isFile() && !tryMigrateRolledIndex(config, logFile, base, firstLineText)) {
             return null;
         }
         Meta meta;
@@ -83,17 +92,108 @@ public class DiskIndexStore {
             return null;
         }
         try {
-            // 首行只读一次，校验与构造共用
-            String firstLineText = BaseUnit.readFirstLine(logFile, config.logCharset);
             if (validate(meta, config, logFile, firstLineText)) {
                 return new RestoreResult(new DiskIndexStore(config, logFile, meta), firstLineText);
             }
         } catch (Exception ignored) {
             // 校验过程异常视为失效
         }
-        deleteStoreFiles(getBaseFile(config, logFile), meta.gen);
+        deleteStoreFiles(base, meta.gen);
         deleteQuietly(metaFile);
         return null;
+    }
+
+    /**
+     * 跨天滚动时，把重命名前的索引组迁移到当前日志文件名对应的key。<br/>
+     * 索引组仍按日志绝对路径标识，因此 a 重命名为 b 后 b 找不到原索引；
+     * 这里按"配置 + 首行 + 已扫描到文件末尾 + 原路径已消失/被替换"四项匹配来认领，
+     * 条件不足时宁可不迁移(退回全量重建)，避免误用别的文件的索引。
+     */
+    private static boolean tryMigrateRolledIndex(LogCollectConfig config, File logFile, String targetBase, String firstLineText) {
+        synchronized (flushLockFor(targetBase)) {
+            if (new File(targetBase + META_SUFFIX).isFile()) {
+                return true; // 并发下已被其他实例迁移完成
+            }
+            File dir = new File(targetBase).getParentFile();
+            File[] metas = null != dir ? dir.listFiles((d, name) ->
+                    name.endsWith(META_SUFFIX) && name.length() == MD5_LEN + META_SUFFIX.length()) : null;
+            if (null == metas) {
+                return false;
+            }
+            String configMd5;
+            try {
+                configMd5 = calcConfigMd5(config);
+            } catch (Exception e) {
+                return false;
+            }
+            for (File metaFile : metas) {
+                Meta meta = loadMetaQuietly(metaFile);
+                if (null == meta || meta.gen < 1 || meta.scannedBytes != logFile.length()
+                        || !configMd5.equals(meta.configMd5) || !firstLineText.equals(meta.firstLineText)) {
+                    continue;
+                }
+                if (isOriginalFileStillPresent(meta, config)) {
+                    continue; // 旧路径仍是原来的文件，说明该组并未被滚动走
+                }
+                String path = metaFile.getAbsolutePath();
+                String oldBase = path.substring(0, path.length() - META_SUFFIX.length());
+                if (oldBase.equals(targetBase)) {
+                    continue;
+                }
+                if (migrateGroup(oldBase, targetBase, meta, logFile)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * 旧路径下是否仍是原文件：路径不存在、或首行已变(被新建同名文件占用)，都视为原文件已被滚动走
+     */
+    private static boolean isOriginalFileStillPresent(Meta meta, LogCollectConfig config) {
+        File old = new File(meta.logFilePath);
+        if (!old.isFile()) {
+            return false;
+        }
+        try {
+            return meta.firstLineText.equals(BaseUnit.readFirstLine(old, config.logCharset));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 把旧key前缀的所有索引文件搬到新key前缀，最后写入更新了日志路径的meta。<br/>
+     * 中途失败时两组都不完整，交由清扫与下次重建兜底，不会产生错误结果
+     */
+    private static boolean migrateGroup(String oldBase, String targetBase, Meta meta, File logFile) {
+        File dir = new File(oldBase).getParentFile();
+        String oldName = new File(oldBase).getName();
+        File[] group = null != dir ? dir.listFiles((d, name) ->
+                name.startsWith(oldName) && name.length() > MD5_LEN) : null;
+        if (null == group) {
+            return false;
+        }
+        for (File file : group) {
+            String suffix = file.getName().substring(oldName.length());
+            if (suffix.startsWith(META_SUFFIX)) {
+                continue; // meta与meta临时文件最后单独处理
+            }
+            try {
+                Files.move(file.toPath(), new File(targetBase + suffix).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                return false;
+            }
+        }
+        meta.logFilePath = logFile.getAbsolutePath();
+        try {
+            writeMetaTo(targetBase, meta);
+        } catch (IOException e) {
+            return false;
+        }
+        deleteQuietly(new File(oldBase + META_SUFFIX));
+        return true;
     }
 
     /**
@@ -448,7 +548,14 @@ public class DiskIndexStore {
     }
 
     private void writeMeta(Meta meta) throws IOException {
-        File metaFile = new File(baseFile + META_SUFFIX);
+        writeMetaTo(baseFile, meta);
+    }
+
+    /**
+     * 写入meta到指定key(供flush与索引迁移共用)，带并发占用重试
+     */
+    private static void writeMetaTo(String base, Meta meta) throws IOException {
+        File metaFile = new File(base + META_SUFFIX);
         File tmpFile = new File(metaFile.getParentFile(), metaFile.getName() + TMP_SUFFIX);
         try (ObjectOutputStream out = new ObjectOutputStream(new BufferedOutputStream(new FileOutputStream(tmpFile)))) {
             out.writeObject(meta);
@@ -774,14 +881,20 @@ public class DiskIndexStore {
         return calcConfigMd5(config);
     }
 
-    private static String getBaseFile(LogCollectConfig config, File logFile) {
-        String fileName;
+    /**
+     * 索引组key：日志绝对路径的md5。B方案保持路径绑定不变，
+     * 跨天滚动的复用由restore时的索引迁移完成，避免改动key规则导致已有索引全部失效
+     */
+    public static String getStoreKey(File logFile) {
         try {
-            fileName = BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
+            return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
         } catch (Exception e) {
             throw new LogException(e);
         }
-        return new File(getIndexDir(config, logFile), fileName).getAbsolutePath();
+    }
+
+    private static String getBaseFile(LogCollectConfig config, File logFile) {
+        return new File(getIndexDir(config, logFile), getStoreKey(logFile)).getAbsolutePath();
     }
 
     /**

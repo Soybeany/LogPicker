@@ -33,6 +33,8 @@ import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Logger;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -45,6 +47,15 @@ import java.util.concurrent.atomic.AtomicLong;
 public class QueryResultService implements Closeable {
 
     private static final DateTimeFormatter INDEX_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final Logger LOG = Logger.getLogger(QueryResultService.class.getName());
+    /**
+     * 查询时发现"无磁盘索引"的文件登记于此，由下一轮刷新在后台补建，请求线程不扫描
+     */
+    private final Set<File> pendingIndexFiles = ConcurrentHashMap.newKeySet();
+    /**
+     * 待补建队列上限，避免异常查询把大量历史文件压进后台刷新
+     */
+    private static final int MAX_PENDING_INDEX_FILES = 100;
 
     private final LogCollectConfig logCollectConfig;
     private final FileProvider fileProvider;
@@ -126,15 +137,30 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 扫描指定文件范围内的日志增量并写入磁盘索引(纯扫描，不含清扫)。<br/>
-     * 由用户或定时器触发，查询路径不执行扫描；清扫由sweepFiles独立承担，
-     * 两者可分别投递到不同工作线程并行执行
+     * 扫描指定文件范围内的日志增量并写入磁盘索引。<br/>
+     * 由用户或定时器触发，查询路径不执行扫描；清扫由sweepFiles独立承担。<br/>
+     * 会合并查询登记的"待补建文件"(超出定时刷新窗口的历史文件)，
+     * 每个文件独立处理，单个文件失败不影响本轮其余文件
      */
     public void refreshIndexes(FileParam param) {
         List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+        // 合并后台补建队列；文件已消失的直接出队
+        for (File pending : new ArrayList<>(pendingIndexFiles)) {
+            if (!pending.isFile()) {
+                pendingIndexFiles.remove(pending);
+            } else if (!logFiles.contains(pending)) {
+                logFiles.add(pending);
+            }
+        }
         for (File logFile : logFiles) {
-            // 增量在updateAndGet内部flush进磁盘索引，随后释放
-            scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
+            try {
+                // 增量在updateAndGet内部flush进磁盘索引，随后释放
+                scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
+                pendingIndexFiles.remove(logFile);
+            } catch (Exception e) {
+                // 跨天瞬间新文件可能为空、或文件正被日志框架滚动；本文件失败不中断本轮其余文件
+                LOG.warning("索引刷新失败(" + logFile.getAbsolutePath() + "):" + e.getMessage());
+            }
         }
     }
 
@@ -147,8 +173,14 @@ public class QueryResultService implements Closeable {
         try {
             // 清扫过期/孤儿查询结果临时文件
             tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
-            // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)
+            // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)；
+            // 同样合并待补建队列，使超出刷新窗口的历史文件所在目录也被覆盖
             List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+            for (File pending : pendingIndexFiles) {
+                if (pending.isFile() && !logFiles.contains(pending)) {
+                    logFiles.add(pending);
+                }
+            }
             sweepIndexDirs(logFiles);
         } catch (Exception ignored) {
             // 清扫失败不影响扫描与查询主流程
@@ -204,6 +236,22 @@ public class QueryResultService implements Closeable {
         } catch (Exception ignored) {
             // 清扫失败不影响刷新主流程
         }
+    }
+
+    /**
+     * 登记"无磁盘索引"的文件到后台补建队列，由下一轮定时刷新异步建索引，
+     * 请求线程只做登记、不执行扫描。队列满时引导用户手动刷新
+     */
+    private void markPendingIndex(File logFile, List<String> msgs) {
+        String name = "“" + logFile.getName() + "”";
+        if (pendingIndexFiles.size() >= MAX_PENDING_INDEX_FILES && !pendingIndexFiles.contains(logFile)) {
+            msgs.add(name + "尚无有效磁盘索引，待补建队列已满，请调用refreshIndexes?days=N手动刷新；或添加syncScan=true立即建索引");
+            return;
+        }
+        boolean added = pendingIndexFiles.add(logFile);
+        String queueDesc = added ? "已加入后台补建队列" : "后台补建中";
+        msgs.add(name + "尚无有效磁盘索引，" + queueDesc
+                + "(下一轮定时刷新后可用)；也可添加syncScan=true立即建索引，或调用refreshIndexes?days=N手动刷新");
     }
 
     private QueryResult loadResultFromParam(Map<String, String[]> param) {
@@ -315,7 +363,7 @@ public class QueryResultService implements Closeable {
         indexes = logIndexService.restoreFromDisk(logFile);
         if (null == indexes) {
             indexes = new LogIndexes(logCollectConfig, logFile);
-            msgs.add("“" + logFile.getName() + "”尚无有效磁盘索引，可在查询参数中添加syncScan=true同步建索引，或先调用refreshIndexes刷新接口");
+            markPendingIndex(logFile, msgs);
         } else {
             msgs.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
         }

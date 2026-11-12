@@ -46,8 +46,9 @@
 * 配置定时器(**触发-执行分离**)：定时器线程只按周期打点，`refreshIndexes` 与 `sweepFiles`
   分别提交到两个独立工作线程并行执行，各自用 `AtomicBoolean` CAS 防任务堆积。
   完整装配参考 `BootModule/LogCollectorDemo/src/main/java/com/soybeany/log/demo/controller/QueryController.java`
-* 提供「查询日志」「帮助」api，并建议额外提供手动刷新入口 `POST /query/refreshIndexes`(先 sweepFiles 再 refreshIndexes)
-* 查询参数新增 `syncScan=true`：需要在本次请求内同步补扫增量时使用，默认 false(开启后该次请求会包含补扫耗时)
+* 提供「查询日志」「帮助」api，并建议额外提供手动刷新入口 `POST /query/refreshIndexes?days=N`(先 sweepFiles 再 refreshIndexes)；查更早的历史日志时调大 `days`，不传则用配置值
+* 查询参数 `syncScan=true`：需要在本次请求内同步补扫增量时使用，默认 false(开启后该次请求会包含补扫耗时)
+* 超出 `index-refresh-days` 窗口的历史文件：查询发现无磁盘索引时只登记到后台补建队列，**下一轮定时刷新**自动建索引，请求线程不扫描；也可 `syncScan=true` 立即建索引，或调用 `refreshIndexes?days=N` 手动刷新
 * 在 `@PreDestroy` 中依次停止定时器与两个工作线程，并调用 `queryService.close()`(释放 holder、删除查询临时目录)
 * 标签模块继承 `TagWriteListener`，可按需重写几个 protected 方法
 * 调用「帮助」接口(`/query/help`)查看使用说明，并开始日志查询
@@ -58,13 +59,14 @@
 * `java.io.tmpdir` 可写：查询结果/分页状态落在 `logpicker-query/`，过期或服务关闭时自动清理
 * 修改 `logCharset`、行/标签正则、`tagsToIndex` 会使磁盘索引按 configMd5 校验失效并全量重建
 * 日志读取使用 NIO `FileChannel`（Windows 下带 `FILE_SHARE_DELETE`），扫描/查询期间不会阻碍 logback 等日志框架重命名滚动文件；若扫描期间文件被滚动替换，本次扫描结果会自动丢弃，下次刷新重建索引
+* **跨天滚动索引迁移**：索引组仍按日志绝对路径标识；当天日志 a 被重命名为历史文件 b 后，若旧索引与 b 的首行、扫描进度、配置一致，索引组会自动迁移到 b 对应的文件名，无需全量重建。建议显式配置 `indexSnapshotDir`，避免滚动到不同目录时找不到索引组
 
 ### 从旧版本升级的注意点
 
 * `LogIndexes` 移除 `uidRanges` / `timeIndexMap` / `tagUidMap` 三个公开字段，
   改用 `store.getUidRanges()` / `timeXxx()` / `forEachTag()` / `hasUid()`
 * `QueryResult.logPacks` 现为不可变的 `FileStoredLogPacks`(流式读取)，自定义 `LogExporter` 中不要对其 add/sort
-* `QueryService.refreshIndexes()` 现在是纯扫描，需另调 `sweepFiles()` 完成临时文件清理
+* `QueryService.refreshIndexes()` 现在是纯扫描，需另调 `sweepFiles()` 完成临时文件清理；单个文件刷新失败不会中断本轮其余文件
 * 查询入口 `simpleQuery` / `simpleQueryWithMultiValueParam`、`FileProvider` 接口、`LogTagWriter` 标签模块无需改动
 
 ### 说明文档

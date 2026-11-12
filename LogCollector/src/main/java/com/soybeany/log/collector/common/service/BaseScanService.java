@@ -1,6 +1,5 @@
 package com.soybeany.log.collector.common.service;
 
-import com.soybeany.config.BDCipherUtils;
 import com.soybeany.log.collector.common.data.BaseUnit;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
@@ -142,14 +141,10 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
     }
 
     /**
-     * 单元的缓存key(日志文件绝对路径的md5)，刷新与查询路径共用
+     * 单元的缓存key(与磁盘索引组共用日志路径key)，刷新与查询路径共用
      */
     public static String getUnitKey(File logFile) {
-        try {
-            return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
-        } catch (Exception e) {
-            throw new LogException(e);
-        }
+        return DiskIndexStore.getStoreKey(logFile);
     }
 
 }
