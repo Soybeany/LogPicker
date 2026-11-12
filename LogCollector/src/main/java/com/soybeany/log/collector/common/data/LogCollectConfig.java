@@ -3,6 +3,7 @@ package com.soybeany.log.collector.common.data;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.util.Md5Calculator;
 
+import java.nio.charset.Charset;
 import java.time.format.DateTimeFormatter;
 import java.util.Collection;
 import java.util.LinkedHashSet;
@@ -16,9 +17,16 @@ import java.util.regex.Pattern;
 public class LogCollectConfig implements Cloneable {
 
     /**
-     * 日志的字符集
+     * 日志字符集的自动判定值：按当前运行环境(操作系统/JVM编码)判断
      */
-    public String logCharset = "GBK";
+    public static final String LOG_CHARSET_AUTO = "auto";
+
+    /**
+     * 日志的字符集，默认"auto"：按当前运行环境自动判断；也可显式指定如 GBK、UTF-8。<br/>
+     * 构造与withLogCharset时即解析为具体编码名，配置对象中始终保存真实编码名，
+     * 使configMd5在同一环境下保持稳定、跨编码环境时自动失效重建索引
+     */
+    public String logCharset = resolveLogCharset(null);
     /**
      * 行解析的正则
      */
@@ -85,9 +93,45 @@ public class LogCollectConfig implements Cloneable {
     }
 
     public LogCollectConfig withLogCharset(String logCharset) {
-        this.logCharset = logCharset;
+        this.logCharset = resolveLogCharset(logCharset);
         configMd5Cache = null;
         return this;
+    }
+
+    /**
+     * 解析日志字符集：<br/>
+     * - null/空/auto(忽略大小写)：按当前环境自动判断，优先取JDK18+的native.encoding
+     *   (反映操作系统本地编码，中文Windows通常为GBK，Linux通常为UTF-8)，
+     *   不可用时退回Charset.defaultCharset()(JDK18+默认UTF-8)；<br/>
+     * - 显式指定的编码名统一规范化为Charset标准名，使"gbk"与auto解析出的"GBK"等价，
+     *   避免仅因大小写/别名不同导致磁盘索引重建
+     */
+    public static String resolveLogCharset(String charset) {
+        String value = null == charset ? "" : charset.trim();
+        if (value.isEmpty() || LOG_CHARSET_AUTO.equalsIgnoreCase(value)) {
+            return detectEnvCharset();
+        }
+        try {
+            return Charset.forName(value).name();
+        } catch (Exception e) {
+            // 非法名称原样保留，由实际读取处抛出明确异常
+            return value;
+        }
+    }
+
+    private static String detectEnvCharset() {
+        String nativeEncoding = System.getProperty("native.encoding");
+        if (null != nativeEncoding) {
+            String candidate = nativeEncoding.trim();
+            try {
+                if (Charset.isSupported(candidate)) {
+                    return Charset.forName(candidate).name();
+                }
+            } catch (Exception ignored) {
+                // 名称非法或不支持时退回JVM默认编码
+            }
+        }
+        return Charset.defaultCharset().name();
     }
 
     public LogCollectConfig withNoUidPlaceholder(String noUidPlaceholder) {

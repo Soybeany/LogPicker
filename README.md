@@ -32,6 +32,7 @@
 </dependency>`
 
 * 定义配置(下载源码后，每个属性有说明)，需重点关注：
+	* `log-charset`：日志字符集，默认 `auto`（按当前运行环境自动判断：优先取操作系统本地编码，中文 Windows 通常为 GBK、Linux 通常为 UTF-8）；也可显式指定如 `gbk`、`UTF-8`
 	* `indexSnapshotDir`：磁盘索引目录；不配置时落在日志文件同级的 `logpicker-index/`，需可写且持久化
 	* `resultRetainSec`：查询结果保留秒数(滑动续期)，决定 `resultId` 有效期与临时文件清理阈值
 	* `index-refresh-interval-sec` / `index-refresh-days`：定时刷新间隔与覆盖天数(示例为 30 秒 / 3 天)

@@ -15,8 +15,8 @@ config:
   log-today-file-name: spring.log
   # 历史日志文件的命名，使用<?TimeFormat?>作时间占位
   log-history-file-name: sysAudit.log.<?yyyy-MM-dd?>.log
-  # 日志的字符集
-  log-charset: gbk
+  # 日志的字符集：auto(默认)按当前运行环境自动判断(优先取操作系统本地编码，中文Windows通常为GBK，Linux通常为UTF-8)；也可显式指定如 gbk、UTF-8
+  log-charset: auto
   # 行解析的正则
   #  line-parse-regex: ^(?<time>.{10} .{8})\.\d{3}\s+(?<level>INFO|WARN|ERROR) (?<uid>.+?) --- \[\s*(?<thread>.+?)] :\s{1}(?<content>.*)
   #  line-parse-regex: ^\[(?<time>.{17})] \[(?<level>INFO|WARN|ERROR)] \[(?<uid>.*?)] \[(?<thread>.+?)] \{(?<pos>.+?)}-(?<content>.*)

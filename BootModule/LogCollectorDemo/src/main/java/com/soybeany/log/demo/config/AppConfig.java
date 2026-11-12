@@ -19,7 +19,7 @@ public class AppConfig {
     public String dirToScan;
     public String logTodayFileName;
     public String logHistoryFileName;
-    public String logCharset;
+    public String logCharset = "auto";
     public String lineParseRegex;
     public String tagParseRegex;
     public String noUidPlaceholder;
