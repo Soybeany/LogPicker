@@ -84,6 +84,12 @@ public class QueryController {
                 .defaultResults()
                 .defaultSpecials()
                 .defaultTimeSupports()
+                .addOthers("索引刷新与临时文件",
+                        resolveRefreshScheduleDesc(),
+                        "手动刷新：POST /query/refreshIndexes 立即刷新最近N天的磁盘索引并顺带清扫临时文件",
+                        "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
+                        "磁盘索引目录：" + resolveIndexDirDesc(),
+                        "查询结果临时文件：系统临时目录下的logpicker-query，页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
                 .build();
     }
 
@@ -129,6 +135,19 @@ public class QueryController {
      */
     private int resolveRefreshDays() {
         return appConfig.indexRefreshDays > 0 ? appConfig.indexRefreshDays : 3;
+    }
+
+    private String resolveRefreshScheduleDesc() {
+        return appConfig.indexRefreshIntervalSec > 0
+                ? "定时刷新：每" + appConfig.indexRefreshIntervalSec + "秒扫描最近" + resolveRefreshDays()
+                        + "天的日志文件并增量写入磁盘索引；清扫任务在独立线程并行执行"
+                : "定时刷新：已关闭(indexRefreshIntervalSec=0)，需手动调用POST /query/refreshIndexes，或在请求中指定syncScan=true";
+    }
+
+    private String resolveIndexDirDesc() {
+        return null != appConfig.indexSnapshotDir && !appConfig.indexSnapshotDir.isEmpty()
+                ? appConfig.indexSnapshotDir
+                : "各日志文件同级的logpicker-index目录";
     }
 
     /**
