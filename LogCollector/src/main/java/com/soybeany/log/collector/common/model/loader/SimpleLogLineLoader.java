@@ -3,11 +3,9 @@ package com.soybeany.log.collector.common.model.loader;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogLine;
 import com.soybeany.log.core.model.LogTag;
-import com.soybeany.util.file.BufferedRandomAccessFile;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -23,7 +21,7 @@ import static com.soybeany.log.core.model.Constants.*;
  */
 public class SimpleLogLineLoader implements ILogLineLoader {
 
-    private final RandomAccessFile raf;
+    private final NioBufferedRandomAccessFile reader;
     private final String charSet;
     private final Pattern linePattern;
     private final Pattern tagPattern;
@@ -38,7 +36,7 @@ public class SimpleLogLineLoader implements ILogLineLoader {
         if (!file.exists()) {
             throw new LogException("找不到名称为“" + file.getName() + "”的日志文件");
         }
-        this.raf = new BufferedRandomAccessFile(file, "r");
+        this.reader = new NioBufferedRandomAccessFile(file);
         this.charSet = charset;
         this.linePattern = linePattern;
         this.tagPattern = tagPattern;
@@ -82,14 +80,14 @@ public class SimpleLogLineLoader implements ILogLineLoader {
     public boolean loadNextLogLine(LogLineHolder resultHolder) throws IOException {
         while (true) {
             // 使用自实现的readLine，新JDK(如25)内置readLine/readFully会绕过缓冲类的read()导致读取错误
-            String line = readLineWithBuffer(raf);
+            String line = readLineWithBuffer(reader);
             // 若没有读到新的行，则直接返回
             if (null == line) {
                 return popLastLogLine(resultHolder);
             }
             // 行解析
             String lineString = new String(line.getBytes(StandardCharsets.ISO_8859_1), charSet);
-            long toByte = raf.getFilePointer();
+            long toByte = reader.getFilePointer();
             LogLine curLogLine = parseStringToLogLine(linePattern, lineString, lineTimeFormatter);
             // 读取完整的一行
             if (null == curLogLine) {
@@ -121,11 +119,11 @@ public class SimpleLogLineLoader implements ILogLineLoader {
 
     @Override
     public void close() throws IOException {
-        raf.close();
+        reader.close();
     }
 
     public boolean resetTo(long pointer, LogLineHolder resultHolder) throws IOException {
-        raf.seek(nextFromByte = pointer);
+        reader.seek(nextFromByte = pointer);
         boolean isRead = popLastLogLine(resultHolder);
         readBytes = 0;
         return isRead;
@@ -135,14 +133,15 @@ public class SimpleLogLineLoader implements ILogLineLoader {
 
     /**
      * 基于单字节read()实现的readLine，行为与JDK的RandomAccessFile.readLine一致，
-     * 但不依赖JDK内部实现(新JDK中readLine不再经由可覆写的read())，兼容BufferedRandomAccessFile
+     * 但不依赖JDK内部实现(新JDK中readLine不再经由可覆写的read())，
+     * 由NioBufferedRandomAccessFile提供带缓冲的单字节读取
      */
-    private static String readLineWithBuffer(RandomAccessFile raf) throws IOException {
+    private static String readLineWithBuffer(NioBufferedRandomAccessFile reader) throws IOException {
         StringBuilder input = new StringBuilder();
         int c = -1;
         boolean eol = false;
         while (!eol) {
-            c = raf.read();
+            c = reader.read();
             switch (c) {
                 case -1:
                 case '\n':
@@ -150,9 +149,9 @@ public class SimpleLogLineLoader implements ILogLineLoader {
                     break;
                 case '\r':
                     eol = true;
-                    long cur = raf.getFilePointer();
-                    if (raf.read() != '\n') {
-                        raf.seek(cur);
+                    long cur = reader.getFilePointer();
+                    if (reader.read() != '\n') {
+                        reader.seek(cur);
                     }
                     break;
                 default:

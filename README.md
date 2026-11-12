@@ -57,6 +57,7 @@
 * 磁盘索引目录可写、有足够空间且需持久化(容器部署挂持久卷)；日志目录只读时必须显式配置 `indexSnapshotDir`
 * `java.io.tmpdir` 可写：查询结果/分页状态落在 `logpicker-query/`，过期或服务关闭时自动清理
 * 修改 `logCharset`、行/标签正则、`tagsToIndex` 会使磁盘索引按 configMd5 校验失效并全量重建
+* 日志读取使用 NIO `FileChannel`（Windows 下带 `FILE_SHARE_DELETE`），扫描/查询期间不会阻碍 logback 等日志框架重命名滚动文件；若扫描期间文件被滚动替换，本次扫描结果会自动丢弃，下次刷新重建索引
 
 ### 从旧版本升级的注意点
 
