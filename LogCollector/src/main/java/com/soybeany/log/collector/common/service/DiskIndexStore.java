@@ -504,12 +504,15 @@ public class DiskIndexStore {
             while (diskHas || null != deltaKeyEntry) {
                 // 前进到delta的下一个值
                 while (null == deltaValEntry && null != deltaKeyEntry) {
-                    deltaValIt = deltaKeyEntry.getValue().entrySet().iterator();
+                    if (null == deltaValIt) {
+                        deltaValIt = deltaKeyEntry.getValue().entrySet().iterator();
+                    }
                     if (deltaValIt.hasNext()) {
                         deltaValEntry = deltaValIt.next();
                         break;
                     }
                     deltaKeyEntry = deltaKeyIt.hasNext() ? deltaKeyIt.next() : null;
+                    deltaValIt = null;
                 }
                 int cmp;
                 if (!diskHas && null == deltaValEntry) {

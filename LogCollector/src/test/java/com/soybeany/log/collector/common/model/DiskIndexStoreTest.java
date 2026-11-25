@@ -10,6 +10,7 @@ import com.soybeany.log.core.util.TimeUtils;
 import com.soybeany.util.cache.IDataHolder;
 import com.soybeany.config.BDCipherUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
@@ -48,6 +49,11 @@ class DiskIndexStoreTest {
             "2026-11-11 16:00:06 INFO t1 u1 {c}-TAG-border_start-",
             "2026-11-11 16:00:07 INFO t1 u1 {c}-second trace part",
             "2026-11-11 16:00:08 INFO t1 u1 {c}-TAG-border_end-",
+    };
+    private static final String[] TAG_LINES = {
+            "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+            "2026-11-11 16:00:02 INFO t1 u1 {c}-TAG-url-/test",
+            "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-border_end-",
     };
 
     @TempDir
@@ -295,6 +301,73 @@ class DiskIndexStoreTest {
         assertFalse(staleGen.exists(), "超代际残留文件应被清扫");
         assertTrue(new File(indexDir, base + ".meta").exists(), "有效meta应保留");
         assertTrue(new File(indexDir, base + ".time.g1").exists(), "当前代际文件应保留");
+    }
+
+    @Test
+    @Timeout(5)
+    void testSingleTagValueFlushedExactlyOnce() throws Exception {
+        LogCollectConfig config = newConfig(LINE_REGEX).withTagsToIndex(Collections.singleton("url"));
+        File file = newLogFile(TAG_LINES);
+        LogIndexService service = new LogIndexService(config, new RangeService(config));
+        service.updateAndGetIndexes(msgs::add, holder(), file);
+
+        LogIndexes restored = LogIndexes.restore(config, file);
+        assertNotNull(restored, "索引恢复失败:" + msgs);
+        List<String> values = new ArrayList<>();
+        restored.store.forEachTag("url", (value, uids) -> {
+            values.add(value);
+            assertEquals(Collections.singleton("u1"), uids);
+        });
+        assertEquals(Collections.singletonList("/test"), values, "单个tag值只能写一条记录");
+
+        File indexDir = DiskIndexStore.getIndexDir(config, file);
+        String base = baseNameOf(file);
+        assertEquals(26L, new File(indexDir, base + ".tag.g1").length(), "tag记录应只写入一次");
+        assertEquals(8L, new File(indexDir, base + ".tagoff.g1").length(), "tag偏移应只有一条");
+    }
+
+    @Test
+    void testTagFlushMergesMultipleValuesAndKeys() throws Exception {
+        LogCollectConfig config = newConfig(LINE_REGEX).withTagsToIndex(Arrays.asList("url", "method"));
+        File file = newLogFile(new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+                "2026-11-11 16:00:02 INFO t1 u1 {c}-TAG-url-/b",
+                "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-url-/a",
+                "2026-11-11 16:00:04 INFO t1 u1 {c}-TAG-method-get",
+                "2026-11-11 16:00:05 INFO t1 u1 {c}-TAG-border_end-",
+        });
+        LogIndexService service = new LogIndexService(config, new RangeService(config));
+        StubHolder holder = holder();
+        service.updateAndGetIndexes(msgs::add, holder, file);
+        writeLines(file, new String[]{
+                "2026-11-11 16:00:06 INFO t2 u2 {c}-TAG-border_start-",
+                "2026-11-11 16:00:07 INFO t2 u2 {c}-TAG-url-/c",
+                "2026-11-11 16:00:08 INFO t2 u2 {c}-TAG-url-/a",
+                "2026-11-11 16:00:09 INFO t2 u2 {c}-TAG-method-post",
+                "2026-11-11 16:00:10 INFO t2 u2 {c}-TAG-border_end-",
+        }, true);
+        service.updateAndGetIndexes(msgs::add, holder, file);
+
+        LogIndexes restored = LogIndexes.restore(config, file);
+        assertNotNull(restored, "索引恢复失败:" + msgs);
+        Map<String, Set<String>> urls = new LinkedHashMap<>();
+        restored.store.forEachTag("url", urls::put);
+        Map<String, Set<String>> expectedUrls = new LinkedHashMap<>();
+        expectedUrls.put("/a", new HashSet<>(Arrays.asList("u1", "u2")));
+        expectedUrls.put("/b", Collections.singleton("u1"));
+        expectedUrls.put("/c", Collections.singleton("u2"));
+        assertEquals(expectedUrls, urls, "tag值应按顺序归并且同值uid不重复");
+
+        Map<String, Set<String>> methods = new LinkedHashMap<>();
+        restored.store.forEachTag("method", methods::put);
+        Map<String, Set<String>> expectedMethods = new LinkedHashMap<>();
+        expectedMethods.put("get", Collections.singleton("u1"));
+        expectedMethods.put("post", Collections.singleton("u2"));
+        assertEquals(expectedMethods, methods, "切换tag key后应继续写入后续值");
+
+        File indexDir = DiskIndexStore.getIndexDir(config, file);
+        assertEquals(40L, new File(indexDir, baseNameOf(file) + ".tagoff.g2").length(),
+                "5个唯一(key,value)应对应5条偏移");
     }
 
     @Test
