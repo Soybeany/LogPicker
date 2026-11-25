@@ -3,6 +3,7 @@ package com.soybeany.log.collector.common.service;
 import com.soybeany.config.BDCipherUtils;
 import com.soybeany.log.collector.common.data.BaseUnit;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
+import com.soybeany.log.core.model.Constants;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogPack;
@@ -10,8 +11,14 @@ import com.soybeany.log.core.model.LogPack;
 import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.regex.Matcher;
 
 /**
  * 磁盘索引存储(类LSM)：<br/>
@@ -32,8 +39,10 @@ public class DiskIndexStore {
     private static final String UID_OFF_SUFFIX = ".uidoff.g";
     private static final String TAG_SUFFIX = ".tag.g";
     private static final String TAG_OFF_SUFFIX = ".tagoff.g";
+    private static final DateTimeFormatter INDEX_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final int DATE_PREFIX_LEN = 11;
     /**
-     * 索引文件名前缀为日志路径的md5(定长32个十六进制字符)
+     * 索引文件名由日志日期前缀和日志路径md5组成，md5定长32个字符
      */
     private static final int MD5_LEN = 32;
 
@@ -52,17 +61,17 @@ public class DiskIndexStore {
     private final Map<String, LinkedList<FileRange>> uidDelta = new HashMap<>();
     private final Map<String, Map<String, Set<String>>> tagDelta = new HashMap<>();
 
-    private DiskIndexStore(LogCollectConfig config, File logFile, Meta meta) {
+    private DiskIndexStore(LogCollectConfig config, File logFile, String baseFile, Meta meta) {
         this.config = config;
         this.logFile = logFile;
-        this.baseFile = getBaseFile(config, logFile);
+        this.baseFile = baseFile;
         this.meta = meta;
     }
 
     // ********************创建与恢复********************
 
     public static DiskIndexStore createNew(LogCollectConfig config, File logFile) {
-        return new DiskIndexStore(config, logFile, null);
+        return new DiskIndexStore(config, logFile, getBaseFile(config, logFile), null);
     }
 
     /**
@@ -81,6 +90,7 @@ public class DiskIndexStore {
             return null; // 空文件或读取失败，无法校验也无法迁移
         }
         if (!metaFile.isFile() && !tryMigrateRolledIndex(config, logFile, base, firstLineText)) {
+            deleteOtherIndexesForPath(logFile, base);
             return null;
         }
         Meta meta;
@@ -92,15 +102,39 @@ public class DiskIndexStore {
             return null;
         }
         try {
-            if (validate(meta, config, logFile, firstLineText)) {
-                return new RestoreResult(new DiskIndexStore(config, logFile, meta), firstLineText);
+            if (validate(meta, config, logFile, firstLineText, base)) {
+                return new RestoreResult(new DiskIndexStore(config, logFile, base, meta), firstLineText);
             }
         } catch (Exception ignored) {
             // 校验过程异常视为失效
         }
         deleteStoreFiles(base, meta.gen);
         deleteQuietly(metaFile);
+        deleteOtherIndexesForPath(logFile, base);
         return null;
+    }
+
+    private static void deleteOtherIndexesForPath(File logFile, String targetBase) {
+        String storeKey = getStoreKey(logFile);
+        File dir = new File(targetBase).getParentFile();
+        File[] metas = null != dir ? dir.listFiles((d, name) ->
+                name.endsWith(META_SUFFIX) && isIndexBaseName(name.substring(0, name.length() - META_SUFFIX.length()))
+                        && name.endsWith("_" + storeKey + META_SUFFIX)) : null;
+        if (null == metas) {
+            return;
+        }
+        for (File metaFile : metas) {
+            String oldBase = metaFile.getAbsolutePath().substring(0, metaFile.getAbsolutePath().length() - META_SUFFIX.length());
+            if (oldBase.equals(targetBase)) {
+                continue;
+            }
+            Meta meta = loadMetaQuietly(metaFile);
+            if (null == meta || null == meta.logFilePath || !meta.logFilePath.equals(logFile.getAbsolutePath())) {
+                continue;
+            }
+            deleteStoreFiles(oldBase, meta.gen);
+            deleteQuietly(metaFile);
+        }
     }
 
     /**
@@ -116,7 +150,7 @@ public class DiskIndexStore {
             }
             File dir = new File(targetBase).getParentFile();
             File[] metas = null != dir ? dir.listFiles((d, name) ->
-                    name.endsWith(META_SUFFIX) && name.length() == MD5_LEN + META_SUFFIX.length()) : null;
+                    name.endsWith(META_SUFFIX) && isIndexBaseName(name.substring(0, name.length() - META_SUFFIX.length()))) : null;
             if (null == metas) {
                 return false;
             }
@@ -128,7 +162,7 @@ public class DiskIndexStore {
             }
             for (File metaFile : metas) {
                 Meta meta = loadMetaQuietly(metaFile);
-                if (null == meta || meta.gen < 1 || meta.scannedBytes != logFile.length()
+                if (null == meta || null == meta.logFilePath || meta.gen < 1 || meta.scannedBytes != logFile.length()
                         || !configMd5.equals(meta.configMd5) || !firstLineText.equals(meta.firstLineText)) {
                     continue;
                 }
@@ -858,15 +892,15 @@ public class DiskIndexStore {
         }
     }
 
-    private static boolean validate(Meta meta, LogCollectConfig config, File logFile, String firstLineText) throws Exception {
+    private static boolean validate(Meta meta, LogCollectConfig config, File logFile, String firstLineText, String baseFile) throws Exception {
         if (!meta.logFilePath.equals(logFile.getAbsolutePath())
                 || !meta.configMd5.equals(calcConfigMd5(config))
                 || !meta.firstLineText.equals(firstLineText)
                 || meta.scannedBytes < 0 || meta.scannedBytes > logFile.length()
                 || meta.gen < 1
-                || (meta.timeCount > 0 && timeFile(getBaseFile(config, logFile), meta.gen).length() != (long) meta.timeCount * 16)
-                || (meta.uidCount > 0 && uidOffFile(getBaseFile(config, logFile), meta.gen).length() != (long) meta.uidCount * 8)
-                || (meta.tagCount > 0 && tagOffFile(getBaseFile(config, logFile), meta.gen).length() != (long) meta.tagCount * 8)) {
+                || (meta.timeCount > 0 && timeFile(baseFile, meta.gen).length() != (long) meta.timeCount * 16)
+                || (meta.uidCount > 0 && uidOffFile(baseFile, meta.gen).length() != (long) meta.uidCount * 8)
+                || (meta.tagCount > 0 && tagOffFile(baseFile, meta.gen).length() != (long) meta.tagCount * 8)) {
             return false;
         }
         return true;
@@ -885,8 +919,7 @@ public class DiskIndexStore {
     }
 
     /**
-     * 索引组key：日志绝对路径的md5。B方案保持路径绑定不变，
-     * 跨天滚动的复用由restore时的索引迁移完成，避免改动key规则导致已有索引全部失效
+     * 索引组key：日志绝对路径的md5；日期仅用于文件名展示，跨天滚动通过索引迁移复用
      */
     public static String getStoreKey(File logFile) {
         try {
@@ -896,8 +929,47 @@ public class DiskIndexStore {
         }
     }
 
+    public static String getIndexBaseName(LogCollectConfig config, File logFile) {
+        return readIndexDate(config, logFile) + "_" + getStoreKey(logFile);
+    }
+
     private static String getBaseFile(LogCollectConfig config, File logFile) {
-        return new File(getIndexDir(config, logFile), getStoreKey(logFile)).getAbsolutePath();
+        return new File(getIndexDir(config, logFile), getIndexBaseName(config, logFile)).getAbsolutePath();
+    }
+
+    private static String readIndexDate(LogCollectConfig config, File logFile) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(logFile), config.logCharset))) {
+            String line;
+            while (null != (line = reader.readLine())) {
+                Matcher matcher = config.lineParsePattern.matcher(line);
+                if (!matcher.find()) {
+                    continue;
+                }
+                try {
+                    return LocalDateTime.parse(matcher.group(Constants.PARSER_KEY_TIME), config.lineTimeFormatter)
+                            .toLocalDate().format(INDEX_DATE_FORMAT);
+                } catch (Exception ignored) {
+                    // 首条无法解析时间的行不作为日期来源
+                }
+            }
+        } catch (Exception ignored) {
+            // 读取失败时使用文件修改日期兜底
+        }
+        long modified = logFile.lastModified();
+        return LocalDate.ofInstant(Instant.ofEpochMilli(modified > 0 ? modified : System.currentTimeMillis()), ZoneId.systemDefault())
+                .format(INDEX_DATE_FORMAT);
+    }
+
+    private static boolean isIndexBaseName(String name) {
+        if (name.length() != DATE_PREFIX_LEN + MD5_LEN || name.charAt(DATE_PREFIX_LEN - 1) != '_') {
+            return false;
+        }
+        try {
+            LocalDate.parse(name.substring(0, 10), INDEX_DATE_FORMAT);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**
@@ -1041,14 +1113,13 @@ public class DiskIndexStore {
             return;
         }
         long deadline = System.currentTimeMillis() - staleThresholdMs;
-        // 按基础文件名(md5，定长32字符)分组，一组即一个日志文件的全部索引文件
+        // 按完整基础文件名分组，一组即一个日志文件的全部索引文件
         Map<String, List<File>> groups = new LinkedHashMap<>();
         for (File file : files) {
-            String name = file.getName();
-            if (name.length() <= MD5_LEN) {
-                continue;
+            String baseName = indexBaseNameOfFile(file.getName());
+            if (null != baseName) {
+                groups.computeIfAbsent(baseName, k -> new LinkedList<>()).add(file);
             }
-            groups.computeIfAbsent(name.substring(0, MD5_LEN), k -> new LinkedList<>()).add(file);
         }
         for (Map.Entry<String, List<File>> entry : groups.entrySet()) {
             try {
@@ -1094,6 +1165,31 @@ public class DiskIndexStore {
                 deleteQuietly(file);
             }
         }
+    }
+
+    private static String indexBaseNameOfFile(String fileName) {
+        String baseName;
+        if (fileName.endsWith(META_SUFFIX + TMP_SUFFIX)) {
+            baseName = fileName.substring(0, fileName.length() - META_SUFFIX.length() - TMP_SUFFIX.length());
+        } else if (fileName.endsWith(META_SUFFIX)) {
+            baseName = fileName.substring(0, fileName.length() - META_SUFFIX.length());
+        } else {
+            String[] suffixes = {TIME_SUFFIX, UID_SUFFIX, UID_OFF_SUFFIX, TAG_SUFFIX, TAG_OFF_SUFFIX};
+            baseName = null;
+            for (String suffix : suffixes) {
+                int index = fileName.lastIndexOf(suffix);
+                if (index <= 0) {
+                    continue;
+                }
+                try {
+                    Integer.parseInt(fileName.substring(index + suffix.length()));
+                    baseName = fileName.substring(0, index);
+                    break;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return null != baseName && isIndexBaseName(baseName) ? baseName : null;
     }
 
     /**

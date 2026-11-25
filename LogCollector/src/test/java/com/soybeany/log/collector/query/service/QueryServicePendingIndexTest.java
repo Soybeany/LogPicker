@@ -102,7 +102,7 @@ class QueryServicePendingIndexTest {
 
     private File metaOf(File logFile) {
         LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT).withLogCharset("UTF-8");
-        return new File(DiskIndexStore.getIndexDir(config, logFile), DiskIndexStore.getStoreKey(logFile) + ".meta");
+        return new File(DiskIndexStore.getIndexDir(config, logFile), DiskIndexStore.getIndexBaseName(config, logFile) + ".meta");
     }
 
     private String query() {

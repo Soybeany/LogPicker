@@ -8,7 +8,6 @@ import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.util.TimeUtils;
 import com.soybeany.util.cache.IDataHolder;
-import com.soybeany.config.BDCipherUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -61,7 +60,7 @@ class DiskIndexStoreTest {
 
     private final List<String> msgs = new ArrayList<>();
 
-    private LogCollectConfig newConfig(String lineRegex) {
+    private static LogCollectConfig newConfig(String lineRegex) {
         return new LogCollectConfig(lineRegex, TAG_REGEX, TIME_FORMAT)
                 .withLogCharset("UTF-8");
     }
@@ -112,10 +111,10 @@ class DiskIndexStoreTest {
     }
 
     /**
-     * 日志文件对应的索引基础文件名(md5)
+     * 日志文件对应的索引基础文件名(日期前缀 + md5)
      */
     private static String baseNameOf(File logFile) throws Exception {
-        return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
+        return DiskIndexStore.getIndexBaseName(newConfig(LINE_REGEX), logFile);
     }
 
     /**
@@ -152,6 +151,23 @@ class DiskIndexStoreTest {
     }
 
     @Test
+    void testIndexFileNamesUseFirstLogDatePrefix() throws Exception {
+        File file = newLogFile(concat(new String[]{"not a log line"}, INIT_LINES));
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+
+        assertTrue(base.startsWith("2026-11-11_"), "日期应取首条可解析日志记录的日期");
+        assertTrue(new File(indexDir, base + ".meta").isFile());
+        assertFalse(new File(indexDir, DiskIndexStore.getStoreKey(file) + ".meta").exists(), "新索引不应使用无日期前缀的文件名");
+
+        writeLines(file, APPEND_LINES, true);
+        LogIndexes restored = LogIndexes.restore(newConfig(LINE_REGEX), file);
+        assertNotNull(restored);
+        assertEquals(base, baseNameOf(file), "追加日志后日期前缀应保持稳定");
+    }
+
+    @Test
     void testIncrementalScanAfterRestore() throws IOException {
         File file = newLogFile(INIT_LINES);
         scan(newService(), file);
@@ -174,12 +190,15 @@ class DiskIndexStoreTest {
     }
 
     @Test
-    void testInvalidOnFileRewritten() throws IOException {
+    void testInvalidOnFileRewritten() throws Exception {
         File file = newLogFile(INIT_LINES);
         scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String oldBase = baseNameOf(file);
         // 覆盖文件(首行变化，模拟日志滚动)
         writeLines(file, new String[]{"2026-11-12 09:00:01 INFO t2 u2 {c}-TAG-border_start-"}, false);
         assertNull(LogIndexes.restore(newConfig(LINE_REGEX), file), "文件内容变更后索引应失效");
+        assertEquals(0, groupFiles(indexDir, oldBase).size(), "旧日期前缀的失效索引应被清理");
     }
 
     @Test
@@ -396,6 +415,7 @@ class DiskIndexStoreTest {
         writeLines(a, APPEND_LINES, true);
         scan(newService(), a);
         File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), a);
+        String oldBase = baseNameOf(a);
 
         // 模拟跨天滚动：当天文件a重命名为历史文件b，内容一字不变
         File b = new File(dir, "test.log.2026-11-12.log");
@@ -406,7 +426,8 @@ class DiskIndexStoreTest {
         assertEquals(b.length(), restored.scannedBytes, "扫描进度应完整保留");
         assertTrue(restored.hasUid("u1"), "迁移后的索引应含完整uid索引");
         assertEquals(5, restored.store.timeCount(), "迁移后的索引应含全部时间记录");
-        assertFalse(new File(indexDir, baseNameOf(a) + ".meta").exists(), "旧组meta应已被迁走");
+        assertFalse(new File(indexDir, oldBase + ".meta").exists(), "旧组meta应已被迁走");
+        assertTrue(new File(indexDir, baseNameOf(b) + ".meta").isFile(), "新组应使用日志日期前缀");
     }
 
     @Test
