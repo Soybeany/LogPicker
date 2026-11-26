@@ -956,8 +956,8 @@ public class DiskIndexStore {
             // 读取失败时使用文件修改日期兜底
         }
         long modified = logFile.lastModified();
-        return LocalDate.ofInstant(Instant.ofEpochMilli(modified > 0 ? modified : System.currentTimeMillis()), ZoneId.systemDefault())
-                .format(INDEX_DATE_FORMAT);
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(modified > 0 ? modified : System.currentTimeMillis()), ZoneId.systemDefault())
+                .toLocalDate().format(INDEX_DATE_FORMAT);
     }
 
     private static boolean isIndexBaseName(String name) {
