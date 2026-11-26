@@ -3,6 +3,7 @@ package com.soybeany.log.collector.common.model.loader;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
@@ -19,6 +20,7 @@ public class NioBufferedRandomAccessFile implements Closeable {
     private static final int BUFFER_SIZE = 64 * 1024;
 
     private final FileChannel channel;
+    // 通过Buffer调用limit/clear，确保JDK9+编译的字节码仍可在JDK8运行
     private final ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
     /**
      * 逻辑读指针
@@ -35,7 +37,7 @@ public class NioBufferedRandomAccessFile implements Closeable {
 
     public NioBufferedRandomAccessFile(File file) throws IOException {
         this.channel = FileChannel.open(file.toPath(), StandardOpenOption.READ);
-        this.buffer.limit(0);
+        ((Buffer) this.buffer).limit(0);
     }
 
     public long getFilePointer() {
@@ -54,7 +56,7 @@ public class NioBufferedRandomAccessFile implements Closeable {
         pointer = position;
         bufferStart = -1;
         bufferLimit = 0;
-        buffer.limit(0);
+        ((Buffer) buffer).limit(0);
     }
 
     /**
@@ -83,9 +85,9 @@ public class NioBufferedRandomAccessFile implements Closeable {
      */
     private boolean fill() throws IOException {
         bufferStart = pointer;
-        buffer.clear();
+        ((Buffer) buffer).clear();
         int count = channel.read(buffer, pointer);
-        buffer.limit(Math.max(0, count));
+        ((Buffer) buffer).limit(Math.max(0, count));
         bufferLimit = Math.max(0, count);
         return count > 0;
     }
