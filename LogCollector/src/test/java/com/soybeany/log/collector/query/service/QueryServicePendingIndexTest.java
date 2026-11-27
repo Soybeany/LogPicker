@@ -4,9 +4,11 @@ import com.soybeany.log.collector.LogCollector;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.query.exporter.DirectReadLogExporter;
+import com.soybeany.log.collector.query.exporter.LogExporter;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.provider.DayBasedRollingFileProvider;
 import com.soybeany.log.collector.query.provider.FileProvider;
+import com.soybeany.log.core.model.ResultInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -81,6 +83,81 @@ class QueryServicePendingIndexTest {
     }
 
     @Test
+    void testRequestParamsShownInMsg() throws Exception {
+        File history = newLogFile("history.log");
+        service = newService(Arrays.asList(history));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"5"});
+        param.put("uidList", new String[]{"u1"});
+        param.put("syncScan", new String[]{"false"});
+        param.put("tags-url", new String[]{"/test", "/demo"});
+
+        String result = queryMessages(param);
+
+        assertTrue(result.contains("请求参数:{countLimit=5, fromTime=2026-11-11 16:00:00, syncScan=false, "
+                        + "tags-url=/test,/demo, toTime=2026-11-11 16:01:00, uidList=u1}"),
+                "应在查询结果中显示按key排序的原始请求参数:" + result);
+        assertTrue(result.contains("生效参数:{fromTime=2026-11-11 16:00:00, toTime=2026-11-11 16:01:00, "
+                        + "countLimit=5, uidCount=1, syncScan=false, logFileCount=0}"),
+                "应显示默认值补齐后的生效参数:" + result);
+        assertTrue(result.contains("查询概况:{选中文件=1, 可查范围文件=0, 索引命中=0(内存=0,磁盘=0), "
+                        + "索引缺失=1, 后台补建=1, 同步补扫=0, 索引异常=0}"),
+                "应显示索引命中、缺失和补建统计:" + result);
+        assertTrue(result.contains("异常文件:{“" + history.getAbsolutePath() + "”=索引尚无时间数据}"),
+                "应汇总无时间数据的异常文件:" + result);
+        assertTrue(result.contains("阶段耗时:{文件发现="), "应显示分阶段耗时:" + result);
+        assertTrue(result.contains("读取统计:{加载日志包=0, 过滤检查=0, 过滤掉=0}"),
+                "应显示本页读取与过滤统计:" + result);
+        assertTrue(result.contains("截断详情:{原因=候选数据已穷尽"), "应显示截断原因:" + result);
+    }
+
+    @Test
+    void testDiagnosticsSkipEmptyFileAndSyncBuildGoodFile() throws Exception {
+        File empty = new File(dir, "empty.log");
+        assertTrue(empty.createNewFile());
+        File good = newLogFile("good.log");
+        service = newService(Arrays.asList(empty, good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("syncScan", new String[]{"true"});
+
+        String result = queryMessages(param);
+
+        assertTrue(result.contains("查询概况:{选中文件=2, 可查范围文件=1, 索引命中=0(内存=0,磁盘=0), "
+                        + "索引缺失=2, 后台补建=0, 同步补扫=1, 索引异常=0}"),
+                "应统计空文件、同步补建和最终可查范围:" + result);
+        assertTrue(result.contains("异常文件:{“" + empty.getAbsolutePath() + "”=空文件}"),
+                "应明确列出被跳过的空文件:" + result);
+        assertTrue(metaOf(good).isFile(), "syncScan=true 应为正常文件同步建立磁盘索引");
+        String content = service.simpleQueryWithMultiValueParam(param, new DirectReadLogExporter());
+        assertTrue(content.contains("do something"), "空文件不应阻止正常文件查询:" + content);
+    }
+
+    @Test
+    void testTruncationDiagnostics() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-first",
+                "2026-11-11 16:00:02 INFO t1 u2 {c}-second",
+                "2026-11-11 16:00:03 INFO t1 u3 {c}-third",
+        });
+        service = newService(Arrays.asList(good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"1"});
+        param.put("syncScan", new String[]{"true"});
+
+        String result = queryMessages(param);
+
+        assertTrue(result.contains("截断详情:{原因=已达结果上限且仍有候选数据, 本页结果=1, 结果上限=1, "
+                        + "有下一页=true"), "达到上限且仍有数据时应显示可续查:" + result);
+        assertTrue(result.contains("未完成临时记录=2"), "应显示剩余未完成临时记录:" + result);
+    }
+
+    @Test
     void testMultiDayHistoryFileDiscoveredAndBuilt() throws Exception {
         String[] lines = {
                 "2026-11-25 23:59:58 INFO t1 u25 {c}-TAG-border_start-",
@@ -149,6 +226,14 @@ class QueryServicePendingIndexTest {
 
     private String query() {
         return query(range("2026-11-11 16:00:00", "2026-11-11 16:01:00"));
+    }
+
+    private String queryMessages(Map<String, String[]> param) {
+        return service.simpleQueryWithMultiValueParam(param, queryResult -> {
+            ResultInfo info = new ResultInfo();
+            LogExporter.setupResultInfo(queryResult, info);
+            return info.msg.toString();
+        });
     }
 
     private String query(FileParam range) {

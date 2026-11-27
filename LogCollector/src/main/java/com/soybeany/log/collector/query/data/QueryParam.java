@@ -4,6 +4,7 @@ import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.core.model.Constants;
 
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
@@ -13,6 +14,7 @@ import java.util.*;
 public class QueryParam {
 
     private static final String SEPARATOR = "-";
+    private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final String P_KEY_FROM_TIME = "fromTime";
     private static final String P_KEY_TO_TIME = "toTime";
     private static final String P_KEY_COUNT_LIMIT = "countLimit";
@@ -21,6 +23,7 @@ public class QueryParam {
     private static final String P_KEY_SYNC_SCAN = "syncScan";
 
     private final Map<String, Map<String, String[]>> params = new HashMap<>();
+    private final Map<String, String[]> requestParams = new LinkedHashMap<>();
     private final LogCollectConfig logCollectConfig;
 
     private Integer countLimit;
@@ -56,6 +59,7 @@ public class QueryParam {
             if (null == value || 0 == value.length) {
                 continue;
             }
+            requestParams.put(entry.getKey(), value.clone());
             // 处理动态kv
             if (handleKv(entry)) {
                 continue;
@@ -92,6 +96,21 @@ public class QueryParam {
 
     public boolean isSyncScan() {
         return syncScan;
+    }
+
+    public String getRequestParamsText() {
+        StringJoiner joiner = new StringJoiner(", ", "{", "}");
+        new TreeMap<>(requestParams).forEach((key, values) -> joiner.add(key + "=" + String.join(",", values)));
+        return joiner.toString();
+    }
+
+    public String getEffectiveParamsText() {
+        return "{fromTime=" + getFromTime().format(TIME_FORMATTER)
+                + ", toTime=" + getToTime().format(TIME_FORMATTER)
+                + ", countLimit=" + countLimit
+                + ", uidCount=" + uidSet.size()
+                + ", syncScan=" + syncScan
+                + ", logFileCount=" + fileParam.getLogFiles().size() + "}";
     }
 
     public Map<String, String[]> getParams(String prefix) {

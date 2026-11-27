@@ -23,6 +23,10 @@ public class QueryContext {
      */
     public final QueryParam queryParam;
     /**
+     * 查询诊断信息
+     */
+    public final QueryDiagnostics diagnostics = new QueryDiagnostics();
+    /**
      * 使用到的索引
      */
     public final Map<File, LogIndexes> indexesMap = new LinkedHashMap<>();

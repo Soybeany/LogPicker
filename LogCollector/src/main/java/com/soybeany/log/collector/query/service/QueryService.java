@@ -135,6 +135,7 @@ public class QueryService implements Closeable {
     }
 
     private List<LogPack> queryLogPacks(QueryResult result) throws IOException {
+        result.context.diagnostics.resetPageStats();
         // 续查时从临时文件恢复上一页的跨页残留状态(仅当本页尚未计算过)
         if (null == result.logPacks) {
             queryResultService.loadCarryOverState(result);
@@ -145,37 +146,53 @@ public class QueryService implements Closeable {
         needMore = popUnusedResults(result, formalLogPacks);
         // 创建可复用的加载器持有器，遇到相同file时不需重新创建
         Map<File, LogPackLoader<RangesLogLineLoader>> loaderMap = new HashMap<>();
+        long startNanos = System.nanoTime();
         try {
-            if (needMore) {
-                needMore = queryByUnfilteredUidSet(result, formalLogPacks, loaderMap);
-            }
-            if (needMore) {
-                Map<File, LogPackLoader<RangesLogLineLoader>> loaderMapForUid = new HashMap<>();
-                try {
-                    needMore = queryByRanges(result, formalLogPacks, loaderMap, loaderMapForUid);
-                } finally {
-                    // 释放加载器持有器
-                    for (LogPackLoader<RangesLogLineLoader> loader : loaderMapForUid.values()) {
-                        BdFileUtils.closeStream(loader);
+            try {
+                if (needMore) {
+                    needMore = queryByUnfilteredUidSet(result, formalLogPacks, loaderMap);
+                }
+                if (needMore) {
+                    Map<File, LogPackLoader<RangesLogLineLoader>> loaderMapForUid = new HashMap<>();
+                    try {
+                        needMore = queryByRanges(result, formalLogPacks, loaderMap, loaderMapForUid);
+                    } finally {
+                        // 释放加载器持有器
+                        for (LogPackLoader<RangesLogLineLoader> loader : loaderMapForUid.values()) {
+                            BdFileUtils.closeStream(loader);
+                        }
                     }
                 }
+            } finally {
+                result.context.diagnostics.recordPageStage("日志读取", System.nanoTime() - startNanos);
             }
-            // 检测文件是否有变更
-            result.context.indexesMap.values().forEach(indexes -> indexes.check(logCollectConfig));
         } finally {
             // 释放加载器持有器
             for (LogPackLoader<RangesLogLineLoader> loader : loaderMap.values()) {
                 BdFileUtils.closeStream(loader);
             }
         }
+        // 检测文件是否有变更
+        result.context.indexesMap.values().forEach(indexes -> indexes.check(logCollectConfig));
         // 如果记录数不够，则继续遍历临时列表并弹出记录
         if (needMore) {
             popResultsFromUidMap(result, formalLogPacks);
         }
         // 返回结果
+        startNanos = System.nanoTime();
         pagingAndSort(result, formalLogPacks);
+        int remainingUids = result.context.unfilteredUidSet.size();
+        int remainingRangeFiles = result.context.queryRanges.size();
+        int remainingRanges = result.context.queryRanges.values().stream().mapToInt(List::size).sum();
+        int unusedResults = result.context.unusedFilteredResults.size();
+        int tempPacks = result.context.uidTempMap.size();
+        boolean hasNext = null != result.nextId;
         // 页面结果与跨页残留状态写入临时文件，避免在内存驻留；导出时按需流式读取
         queryResultService.spillPageToFiles(result, formalLogPacks);
+        result.context.diagnostics.recordPageStage("结果整理", System.nanoTime() - startNanos);
+        result.context.diagnostics.appendPageMessages(result.msgList, formalLogPacks.size(),
+                result.context.queryParam.getCountLimit(), hasNext, remainingUids, remainingRangeFiles,
+                remainingRanges, unusedResults, tempPacks, queryResultService.isPagingSupported());
         return result.logPacks;
     }
 
@@ -206,6 +223,7 @@ public class QueryService implements Closeable {
             LogPackLoader<RangesLogLineLoader> loader = getLoader(loaderMap, file, result.context.uidTempMap, ranges);
             LogPack logPack;
             while (needMore && null != (logPack = loader.loadNextCompleteLogPack())) {
+                result.context.diagnostics.loadedLogPack();
                 if (isFiltered(result.context, logPack)) {
                     continue;
                 }
@@ -290,6 +308,7 @@ public class QueryService implements Closeable {
             LogPackLoader<RangesLogLineLoader> loader = getLoader(loaderMap, file, uidMap, ranges);
             LogPack logPack;
             while (null != (logPack = loader.loadNextCompleteLogPack())) {
+                queryResult.context.diagnostics.loadedLogPack();
                 if (uid.equals(logPack.uid)) {
                     result.add(logPack);
                 }
@@ -342,12 +361,20 @@ public class QueryService implements Closeable {
     }
 
     private boolean isFiltered(QueryContext context, LogPack logPack) {
-        for (LogFilter filter : context.filters) {
-            if (filter.filterLogPack(logPack)) {
-                return true;
+        long startNanos = System.nanoTime();
+        boolean filtered = false;
+        try {
+            for (LogFilter filter : context.filters) {
+                if (filter.filterLogPack(logPack)) {
+                    filtered = true;
+                    return true;
+                }
             }
+            return false;
+        } finally {
+            context.diagnostics.filterCheck(filtered);
+            context.diagnostics.recordPageStage("过滤", System.nanoTime() - startNanos);
         }
-        return false;
     }
 
     private void pagingAndSort(QueryResult result, List<LogPack> formalLogPacks) {

@@ -9,6 +9,7 @@ import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.FileStoredLogPacks;
 import com.soybeany.log.collector.query.data.QueryContext;
+import com.soybeany.log.collector.query.data.QueryDiagnostics;
 import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
 import com.soybeany.log.collector.query.data.QueryResult;
@@ -242,16 +243,17 @@ public class QueryResultService implements Closeable {
      * 登记"无磁盘索引"的文件到后台补建队列，由下一轮定时刷新异步建索引，
      * 请求线程只做登记、不执行扫描。队列满时引导用户手动刷新
      */
-    private void markPendingIndex(File logFile, List<String> msgs) {
+    private boolean markPendingIndex(File logFile, List<String> msgs) {
         String name = "“" + logFile.getName() + "”";
         if (pendingIndexFiles.size() >= MAX_PENDING_INDEX_FILES && !pendingIndexFiles.contains(logFile)) {
             msgs.add(name + "尚无有效磁盘索引，待补建队列已满，请调用refreshIndexes?days=N手动刷新；或添加syncScan=true立即建索引");
-            return;
+            return false;
         }
         boolean added = pendingIndexFiles.add(logFile);
         String queueDesc = added ? "已加入后台补建队列" : "后台补建中";
         msgs.add(name + "尚无有效磁盘索引，" + queueDesc
                 + "(下一轮定时刷新后可用)；也可添加syncScan=true立即建索引，或调用refreshIndexes?days=N手动刷新");
+        return true;
     }
 
     private QueryResult loadResultFromParam(Map<String, String[]> param) {
@@ -270,6 +272,9 @@ public class QueryResultService implements Closeable {
         submitSweepQuietly();
         QueryParam queryParam = new QueryParam(logCollectConfig, param);
         QueryContext context = new QueryContext(queryParam);
+        QueryDiagnostics diagnostics = context.diagnostics;
+        context.msgList.add("请求参数:" + queryParam.getRequestParamsText());
+        context.msgList.add("生效参数:" + queryParam.getEffectiveParamsText());
         List<Preprocessor> preprocessors = new LinkedList<>();
         moduleFactories.forEach(factory -> factory.onSetupPreprocessors(context, preprocessors));
         List<RangeLimiter> limiters = new LinkedList<>();
@@ -282,20 +287,46 @@ public class QueryResultService implements Closeable {
                 throw new LogException("使用了未知的Preprocessor");
             }
         }
+        long startNanos = System.nanoTime();
+        Set<File> logFiles = fileProvider.onGetFiles(queryParam.getFileParam());
+        diagnostics.recordQueryStage("文件发现", System.nanoTime() - startNanos);
+        diagnostics.setSelectedFiles(logFiles.size());
         Map<File, QueryIndexes> indexesMap = new LinkedHashMap<>();
-        for (File logFile : fileProvider.onGetFiles(queryParam.getFileParam())) {
-            QueryIndexes indexes = initContextWithFile(queryParam, context, limiters, logFile);
-            indexesMap.put(logFile, indexes);
+        startNanos = System.nanoTime();
+        for (File logFile : logFiles) {
+            if (!logFile.isFile()) {
+                diagnostics.indexMiss();
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "文件不存在或不是普通文件");
+                context.msgList.add("“" + logFile.getName() + "”文件不存在或不是普通文件，已跳过");
+                continue;
+            }
+            if (0 == logFile.length()) {
+                diagnostics.indexMiss();
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "空文件");
+                context.msgList.add("“" + logFile.getName() + "”为空文件，已跳过");
+                continue;
+            }
+            try {
+                QueryIndexes indexes = initContextWithFile(queryParam, context, limiters, logFile);
+                indexesMap.put(logFile, indexes);
+            } catch (Exception e) {
+                diagnostics.indexError();
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "初始化失败:" + e.getMessage());
+                context.msgList.add("“" + logFile.getName() + "”初始化失败，已跳过:" + e.getMessage());
+            }
         }
+        diagnostics.recordQueryStage("索引准备", System.nanoTime() - startNanos);
+        diagnostics.setRangeFiles(context.queryRanges.size());
+        diagnostics.appendQueryMessages(context.msgList);
         QueryResult result = new QueryResult(context, indexesMap);
         registerResult(result);
         return result;
     }
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
-        LogIndexes indexes = getQueryIndexes(logFile, queryParam.isSyncScan(), context.msgList);
+        LogIndexes indexes = getQueryIndexes(logFile, queryParam.isSyncScan(), context.msgList, context.diagnostics);
         // 补充索引的时间范围与滞后信息，便于用户判断索引是否严重过期
-        addIndexInfoMsg(logFile, indexes, context.msgList);
+        addIndexInfoMsg(logFile, indexes, context.msgList, context.diagnostics);
         QueryIndexes queryIndexes = QueryIndexes.getNew(logIndexService, indexes);
         context.indexesMap.put(logFile, indexes);
         // 设置待查询的范围
@@ -329,42 +360,64 @@ public class QueryResultService implements Closeable {
      * 内存仅持有单元元信息(扫描进度、临时包等)，索引数据仍在磁盘，不构成内存驻留。<br/>
      * 并发flush若存在多实例场景，由DiskIndexStore的flush锁与meta重同步保证安全
      */
-    private LogIndexes getQueryIndexes(File logFile, boolean syncScan, List<String> msgs) {
+    private LogIndexes getQueryIndexes(File logFile, boolean syncScan, List<String> msgs, QueryDiagnostics diagnostics) {
         String unitKey = BaseScanService.getUnitKey(logFile);
         LogIndexes indexes = null != indexesHolder ? indexesHolder.get(unitKey) : null;
         if (null != indexes) {
             // 开启同步补扫时，复用缓存单元做增量扫描
             if (syncScan) {
+                diagnostics.syncIndexScan();
+                long startNanos = System.nanoTime();
                 try {
-                    return logIndexService.updateAndGetIndexes(msgs::add, indexesHolder, logFile);
+                    LogIndexes updated = logIndexService.updateAndGetIndexes(msgs::add, indexesHolder, logFile);
+                    diagnostics.memoryIndexHit();
+                    return updated;
                 } catch (Exception e) {
+                    diagnostics.indexError();
+                    diagnostics.fileIssue(logFile.getAbsolutePath(), "同步补扫失败:" + e.getMessage());
                     msgs.add("“" + logFile.getName() + "”同步补扫失败，使用既有索引:" + e.getMessage());
+                } finally {
+                    diagnostics.recordQueryStage("同步补扫", System.nanoTime() - startNanos);
                 }
             }
             try {
                 indexes.check(logCollectConfig);
+                diagnostics.memoryIndexHit();
                 return indexes;
             } catch (LogException e) {
+                diagnostics.indexError();
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "内存索引失效:" + e.getMessage());
                 if (null != indexesHolder) {
                     indexesHolder.remove(unitKey);
                 }
             }
         }
         if (syncScan) {
+            diagnostics.syncIndexScan();
+            long startNanos = System.nanoTime();
             try {
                 LogIndexes scanned = logIndexService.updateAndGetIndexes(msgs::add, indexesHolder, logFile);
+                diagnostics.indexMiss();
                 msgs.add("“" + logFile.getName() + "”已同步建索引(扫描位置:" + scanned.scannedBytes + ")");
                 return scanned;
             } catch (Exception e) {
+                diagnostics.indexError();
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "同步建索引失败:" + e.getMessage());
                 msgs.add("“" + logFile.getName() + "”同步建索引失败，尝试只读加载:" + e.getMessage());
+            } finally {
+                diagnostics.recordQueryStage("同步补扫", System.nanoTime() - startNanos);
             }
         }
         // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
         indexes = logIndexService.restoreFromDisk(logFile);
         if (null == indexes) {
+            diagnostics.indexMiss();
             indexes = new LogIndexes(logCollectConfig, logFile);
-            markPendingIndex(logFile, msgs);
+            if (markPendingIndex(logFile, msgs)) {
+                diagnostics.pendingIndex();
+            }
         } else {
+            diagnostics.diskIndexHit();
             msgs.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
         }
         if (null != indexesHolder) {
@@ -423,10 +476,11 @@ public class QueryResultService implements Closeable {
     /**
      * 输出所用索引的时间范围与对文件的覆盖进度，便于用户判断索引是否严重过期
      */
-    private void addIndexInfoMsg(File logFile, LogIndexes indexes, List<String> msgs) {
+    private void addIndexInfoMsg(File logFile, LogIndexes indexes, List<String> msgs, QueryDiagnostics diagnostics) {
         try {
             indexes.lock.lock();
             if (indexes.store.timeIndexEmpty()) {
+                diagnostics.fileIssue(logFile.getAbsolutePath(), "索引尚无时间数据");
                 msgs.add("“" + logFile.getName() + "”索引尚无时间数据");
                 return;
             }
