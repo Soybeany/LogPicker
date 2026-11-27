@@ -38,7 +38,8 @@ public class LogQueryService {
     private final FileProvider fileProvider = new DayBasedRollingFileProvider(
             "D:\\EFB_Logs\\sysAudit",
             "sysAudit.log",
-            "sysAudit.log.<?yyyy-MM-dd?>.log"
+            "sysAudit.log.<?yyyy-MM-dd?>.log",
+            config
     );
 
     private final IDataHolder<LogIndexes> indexesHolder = new StdMemDataHolder<>(config.maxFileIndexesRetain);

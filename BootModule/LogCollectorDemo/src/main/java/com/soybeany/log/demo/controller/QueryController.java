@@ -111,7 +111,7 @@ public class QueryController {
     @PostConstruct
     private void onInit() {
         LogCollectConfig config = appConfig.toLogCollectConfig();
-        FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName);
+        FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName, config);
         queryService = LogCollector.query(config).build(fileProvider);
         // 按配置周期触发最近N天文件的清扫与增量扫描，两者分别投递到独立工作线程异步执行
         if (appConfig.indexRefreshIntervalSec > 0) {

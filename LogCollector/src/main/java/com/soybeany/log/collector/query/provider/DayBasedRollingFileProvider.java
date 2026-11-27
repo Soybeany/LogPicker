@@ -1,14 +1,18 @@
 package com.soybeany.log.collector.query.provider;
 
+import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.query.data.FileParam;
+import com.soybeany.log.core.model.Constants;
 import com.soybeany.log.core.model.LogException;
+import com.soybeany.log.core.util.TimeUtils;
 
-import java.io.File;
+import java.io.*;
+import java.nio.charset.Charset;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.LinkedHashSet;
-import java.util.Optional;
-import java.util.Set;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -23,17 +27,24 @@ public class DayBasedRollingFileProvider implements FileProvider {
     private final String dirToScan;
     private final String logTodayFileName;
     private final String logHistoryFileName;
+    private final LogCollectConfig config;
+    private final Pattern logHistoryFileNamePattern;
+    private final Map<String, CachedTimeRange> timeRangeCache = new ConcurrentHashMap<>();
     private int maxFilesToQuery = 10;
 
     /**
      * @param dirToScan          待扫描的目录
      * @param logTodayFileName   当天日志文件的命名
      * @param logHistoryFileName 历史日志文件的命名，使用<?TimeFormat?>作时间占位
+     * @param config             日志解析配置，用于识别跨多日的合并文件
      */
-    public DayBasedRollingFileProvider(String dirToScan, String logTodayFileName, String logHistoryFileName) {
+    public DayBasedRollingFileProvider(String dirToScan, String logTodayFileName,
+                                       String logHistoryFileName, LogCollectConfig config) {
         this.dirToScan = Optional.ofNullable(dirToScan).orElseThrow(() -> new LogException("dirToScan不能为null"));
         this.logTodayFileName = Optional.ofNullable(logTodayFileName).orElseThrow(() -> new LogException("logTodayFileName不能为null"));
         this.logHistoryFileName = Optional.ofNullable(logHistoryFileName).orElseThrow(() -> new LogException("logHistoryFileName不能为null"));
+        this.config = Optional.ofNullable(config).orElseThrow(() -> new LogException("日志解析配置不能为null"));
+        this.logHistoryFileNamePattern = toHistoryFileNamePattern(logHistoryFileName);
     }
 
     @Override
@@ -52,6 +63,7 @@ public class DayBasedRollingFileProvider implements FileProvider {
             addFiles(logFiles, today, tempDate);
             tempDate = tempDate.plusDays(1);
         }
+        addMultiDayFiles(logFiles, param);
         int size = logFiles.size();
         if (size > maxFilesToQuery) {
             throw new LogException("一次查询最多允许" + maxFilesToQuery + "个文件，当前为" + size + "个");
@@ -68,6 +80,112 @@ public class DayBasedRollingFileProvider implements FileProvider {
     }
 
     // ********************内部方法********************
+
+    private void addMultiDayFiles(Set<File> logFiles, FileParam param) {
+        File dir = new File(dirToScan);
+        File[] candidates = dir.listFiles(file -> file.isFile()
+                && (file.getName().equals(logTodayFileName) || logHistoryFileNamePattern.matcher(file.getName()).matches()));
+        if (null == candidates) {
+            return;
+        }
+        long fromTime = TimeUtils.toMillis(param.getFromTime());
+        long toTime = TimeUtils.toMillis(param.getToTime());
+        timeRangeCache.keySet().removeIf(path -> !new File(path).isFile());
+        for (File file : candidates) {
+            TimeRange range = getTimeRange(file);
+            if (null != range && range.from <= toTime && range.to >= fromTime) {
+                logFiles.add(file);
+            }
+        }
+    }
+
+    private TimeRange getTimeRange(File file) {
+        String path = file.getAbsolutePath();
+        long length = file.length();
+        long modified = file.lastModified();
+        CachedTimeRange cached = timeRangeCache.get(path);
+        if (null != cached && cached.length == length && cached.modified == modified) {
+            return cached.range;
+        }
+        TimeRange range = null;
+        try {
+            Long from = readFirstTime(file);
+            Long to = readLastTime(file);
+            if (null != from && null != to) {
+                range = new TimeRange(Math.min(from, to), Math.max(from, to));
+            }
+        } catch (Exception ignored) {
+            // 文件正在滚动或读取失败时留给按天文件匹配，下一轮缓存失效后重试
+        }
+        timeRangeCache.put(path, new CachedTimeRange(length, modified, range));
+        return range;
+    }
+
+    private Long readFirstTime(File file) throws IOException {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), config.logCharset))) {
+            String line;
+            while (null != (line = reader.readLine())) {
+                Long time = parseTime(line);
+                if (null != time) {
+                    return time;
+                }
+            }
+        }
+        return null;
+    }
+
+    private Long readLastTime(File file) throws IOException {
+        long end = file.length();
+        int blockSize = 64 * 1024;
+        while (end > 0) {
+            long start = Math.max(0, end - blockSize);
+            int count = (int) (end - start);
+            byte[] bytes = new byte[count];
+            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                raf.seek(start);
+                raf.readFully(bytes);
+                boolean fullFirstLine = start == 0 || bytes[0] == '\n' || bytes[0] == '\r';
+                if (!fullFirstLine) {
+                    raf.seek(start - 1);
+                    int previous = raf.read();
+                    fullFirstLine = previous == '\n' || previous == '\r';
+                }
+                String[] lines = new String(bytes, Charset.forName(config.logCharset)).split("\\r\\n|\\n|\\r");
+                for (int i = lines.length - 1; i >= (fullFirstLine ? 0 : 1); i--) {
+                    Long time = parseTime(lines[i]);
+                    if (null != time) {
+                        return time;
+                    }
+                }
+            }
+            end = start;
+        }
+        return null;
+    }
+
+    private Long parseTime(String line) {
+        Matcher matcher = config.lineParsePattern.matcher(line);
+        if (!matcher.find()) {
+            return null;
+        }
+        try {
+            return TimeUtils.toMillis(LocalDateTime.parse(matcher.group(Constants.PARSER_KEY_TIME), config.lineTimeFormatter));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static Pattern toHistoryFileNamePattern(String template) {
+        Matcher matcher = LOG_FILE_TIME_PATTERN.matcher(template);
+        StringBuilder regex = new StringBuilder();
+        int start = 0;
+        while (matcher.find()) {
+            regex.append(Pattern.quote(template.substring(start, matcher.start()))).append(".+?");
+            start = matcher.end();
+        }
+        regex.append(Pattern.quote(template.substring(start)));
+        return Pattern.compile(regex.toString());
+    }
 
     private void addFiles(LinkedHashSet<File> logFiles, LocalDate today, LocalDate date) {
         if (today.isEqual(date)) {
@@ -91,6 +209,28 @@ public class DayBasedRollingFileProvider implements FileProvider {
         }
         String timeString = date.format(DateTimeFormatter.ofPattern(matcher.group(1)));
         return matcher.replaceAll(timeString);
+    }
+
+    private static class TimeRange {
+        final long from;
+        final long to;
+
+        TimeRange(long from, long to) {
+            this.from = from;
+            this.to = to;
+        }
+    }
+
+    private static class CachedTimeRange {
+        final long length;
+        final long modified;
+        final TimeRange range;
+
+        CachedTimeRange(long length, long modified, TimeRange range) {
+            this.length = length;
+            this.modified = modified;
+            this.range = range;
+        }
     }
 
 }
