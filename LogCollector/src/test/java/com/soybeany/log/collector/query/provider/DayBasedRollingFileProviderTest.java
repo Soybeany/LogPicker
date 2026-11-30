@@ -138,6 +138,20 @@ class DayBasedRollingFileProviderTest {
     }
 
     @Test
+    void testListsMissingDailyCandidates() throws Exception {
+        writeLog("app.log.2026-11-25.log", "2026-11-25 12:00:00 INFO t u25 {c}-day25");
+        DayBasedRollingFileProvider provider = newProvider();
+        FileParam range = param("2026-11-25 00:00:00", "2026-11-27 23:59:59");
+        Set<File> selected = provider.onGetFiles(range);
+
+        assertEquals(Collections.singleton(new File(dir, "app.log.2026-11-25.log")), selected);
+        assertEquals(java.util.Arrays.asList(
+                "2026-11-26: app.log.2026-11-26.log / app.log.2026-11-26.log.zip",
+                "2026-11-27: app.log.2026-11-27.log / app.log.2026-11-27.log.zip"),
+                provider.onGetMissingFiles(range, selected));
+    }
+
+    @Test
     void testProvidesIndexDirWithoutMatchingLogFiles() {
         DayBasedRollingFileProvider provider = newProvider();
 

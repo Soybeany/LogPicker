@@ -114,7 +114,7 @@ class QueryServicePendingIndexTest {
         assertTrue(result.contains("生效参数:{fromTime=2026-11-11 16:00:00, toTime=2026-11-11 16:01:00, "
                         + "countLimit=5, uidCount=1, syncScan=false, logFileCount=0}"),
                 "应显示默认值补齐后的生效参数:" + result);
-        assertTrue(result.contains("查询概况:{选中文件=1, 可查范围文件=0, 索引命中=0, "
+        assertTrue(result.contains("查询概况:{选中文件=1, 未匹配文件=0, 可查范围文件=0, 索引命中=0, "
                         + "索引缺失=1, 后台补建=1, 同步补扫=0, 索引异常=0}"),
                 "应显示索引命中、缺失和补建统计:" + result);
         assertTrue(result.contains("异常文件:{“" + history.getAbsolutePath() + "”=索引尚无时间数据}"),
@@ -138,7 +138,7 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("查询概况:{选中文件=2, 可查范围文件=1, 索引命中=0, "
+        assertTrue(result.contains("查询概况:{选中文件=2, 未匹配文件=0, 可查范围文件=1, 索引命中=0, "
                         + "索引缺失=2, 后台补建=0, 同步补扫=1, 索引异常=0}"),
                 "应统计空文件、同步补建和最终可查范围:" + result);
         assertTrue(result.contains("异常文件:{“" + empty.getAbsolutePath() + "”=空文件}"),
@@ -444,6 +444,26 @@ class QueryServicePendingIndexTest {
         assertTrue(second.contains("u26"), "刷新后应查询到中间日期的日志:" + second);
         assertTrue(second.contains("multi-day-content"), "应返回多日文件中的目标正文:" + second);
         assertFalse(second.contains("尚无有效磁盘索引"), "补建后应命中磁盘索引:" + second);
+    }
+
+    @Test
+    void testMissingDayCandidatesShownInDiagnostics() throws Exception {
+        newLogFile("app.log.2026-11-25.log", new String[]{
+                "2026-11-25 16:00:01 INFO t1 u25 {c}-existing",
+        });
+        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT).withLogCharset("UTF-8");
+        FileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
+                "app.log", "app.log.<?yyyy-MM-dd?>.log", config);
+        service = LogCollector.query(config).build(provider);
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-26 00:00:00"});
+        param.put("toTime", new String[]{"2026-11-27 23:59:59"});
+
+        String result = queryMessages(param);
+
+        assertTrue(result.contains("未匹配文件=2"), "应统计缺失日志文件的天数:" + result);
+        assertTrue(result.contains("2026-11-26: app.log.2026-11-26.log / app.log.2026-11-26.log.zip"), result);
+        assertTrue(result.contains("2026-11-27: app.log.2026-11-27.log / app.log.2026-11-27.log.zip"), result);
     }
 
     // ********************内部工具********************

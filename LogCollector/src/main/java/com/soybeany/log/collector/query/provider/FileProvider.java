@@ -6,6 +6,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -21,6 +22,13 @@ public interface FileProvider extends Closeable {
 
     default Set<File> onGetIndexDirs() {
         return Collections.emptySet();
+    }
+
+    /**
+     * 返回查询范围内未匹配到的候选日志文件描述，供诊断使用；自定义Provider可选择不提供
+     */
+    default List<String> onGetMissingFiles(FileParam param, Set<File> selectedFiles) {
+        return Collections.emptyList();
     }
 
     @Override

@@ -412,6 +412,7 @@ public class QueryResultService implements Closeable {
         touchIndexRetention(logFiles);
         diagnostics.recordQueryStage("文件发现", System.nanoTime() - startNanos);
         diagnostics.setSelectedFiles(logFiles.size());
+        diagnostics.setMissingCandidates(fileProvider.onGetMissingFiles(queryParam.getFileParam(), logFiles));
         Map<File, QueryIndexes> indexesMap = new LinkedHashMap<>();
         startNanos = System.nanoTime();
         for (File logFile : logFiles) {

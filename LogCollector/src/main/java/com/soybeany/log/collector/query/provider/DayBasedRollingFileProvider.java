@@ -77,6 +77,57 @@ public class DayBasedRollingFileProvider implements FileProvider {
         return logFiles;
     }
 
+    @Override
+    public List<String> onGetMissingFiles(FileParam param, Set<File> selectedFiles) {
+        if (!param.getLogFiles().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> missingCandidates = new ArrayList<>();
+        LocalDate fDate = param.getFromTime().toLocalDate();
+        LocalDate tDate = param.getToTime().toLocalDate();
+        LocalDate today = LocalDate.now();
+        for (LocalDate date = fDate; !date.isAfter(tDate); date = date.plusDays(1)) {
+            List<String> candidateNames = getCandidateFileNames(today, date);
+            if (!candidateNames.isEmpty() && candidateNames.stream().anyMatch(this::isLogFilePresent)) {
+                continue;
+            }
+            if (isDateCoveredBySelectedFiles(selectedFiles, date)) {
+                continue;
+            }
+            missingCandidates.add(date + ": " + String.join(" / ", candidateNames));
+        }
+        return missingCandidates;
+    }
+
+    private List<String> getCandidateFileNames(LocalDate today, LocalDate date) {
+        String baseName = today.isEqual(date) ? logTodayFileName : toFileName(logHistoryFileName, date);
+        List<String> candidates = new ArrayList<>();
+        candidates.add(baseName);
+        if (!baseName.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            candidates.add(baseName + ".zip");
+        }
+        return candidates;
+    }
+
+    private boolean isLogFilePresent(String fileName) {
+        return new File(dirToScan, fileName).isFile();
+    }
+
+    private boolean isDateCoveredBySelectedFiles(Set<File> selectedFiles, LocalDate date) {
+        long dayStart = TimeUtils.toMillis(date.atStartOfDay());
+        long dayEnd = TimeUtils.toMillis(date.plusDays(1).atStartOfDay()) - 1;
+        for (File file : selectedFiles) {
+            if (isZipFile(file)) {
+                continue;
+            }
+            TimeRange range = getTimeRange(file);
+            if (null != range && range.from <= dayEnd && range.to >= dayStart) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * 配置单次最多能查询的文件数
      */

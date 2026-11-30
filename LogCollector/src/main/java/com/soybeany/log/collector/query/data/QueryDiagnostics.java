@@ -16,6 +16,7 @@ public class QueryDiagnostics implements Serializable {
     private final Map<String, Long> queryStages = new HashMap<>();
     private final Map<String, Long> pageStages = new HashMap<>();
     private final Map<String, String> fileIssues = new LinkedHashMap<>();
+    private final List<String> missingCandidates = new ArrayList<>();
 
     private int selectedFiles;
     private int rangeFiles;
@@ -30,6 +31,11 @@ public class QueryDiagnostics implements Serializable {
 
     public void setSelectedFiles(int selectedFiles) {
         this.selectedFiles = selectedFiles;
+    }
+
+    public void setMissingCandidates(Collection<String> values) {
+        missingCandidates.clear();
+        missingCandidates.addAll(values);
     }
 
     public void setRangeFiles(int rangeFiles) {
@@ -89,6 +95,7 @@ public class QueryDiagnostics implements Serializable {
 
     public void appendQueryMessages(List<String> messages) {
         messages.add("查询概况:{选中文件=" + selectedFiles
+                + ", 未匹配文件=" + missingCandidates.size()
                 + ", 可查范围文件=" + rangeFiles
                 + ", 索引命中=" + diskIndexHits
                 + ", 索引缺失=" + indexMisses
@@ -98,6 +105,14 @@ public class QueryDiagnostics implements Serializable {
         StringJoiner issues = new StringJoiner(", ", "{", "}");
         fileIssues.forEach((path, reason) -> issues.add("“" + path + "”=" + reason));
         messages.add("异常文件:" + (fileIssues.isEmpty() ? "无" : issues.toString()));
+        if (!missingCandidates.isEmpty()) {
+            int showCount = Math.min(10, missingCandidates.size());
+            String details = String.join(", ", missingCandidates.subList(0, showCount));
+            if (missingCandidates.size() > showCount) {
+                details += " ... 等共" + missingCandidates.size() + "项";
+            }
+            messages.add("未匹配文件:" + details);
+        }
     }
 
     public void appendPageMessages(List<String> messages, int pageSize, int countLimit, boolean hasNext,
