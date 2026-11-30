@@ -2,9 +2,11 @@ package com.soybeany.log.collector.query.service;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
+import com.soybeany.log.collector.common.model.LogFileRef;
 import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
+import com.soybeany.log.collector.common.service.ZipLogFileCache;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.FileStoredLogPacks;
 import com.soybeany.log.collector.query.data.QueryContext;
@@ -71,6 +73,7 @@ public class QueryResultService implements Closeable {
      * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
      */
     private final QueryTempFileStore tempFileStore;
+    private final ZipLogFileCache zipLogFileCache;
     /**
      * 查询触发的清扫节流间隔：60秒内不重复提交，避免并发请求重复清扫
      */
@@ -97,16 +100,21 @@ public class QueryResultService implements Closeable {
             resultLocks[i] = new ReentrantLock();
         }
         this.tempFileStore = new QueryTempFileStore((logCollectConfig.resultRetainSec + 60L) * 1000L);
+        this.zipLogFileCache = new ZipLogFileCache();
     }
 
     // ****************************************公开方法****************************************
 
     @Override
     public void close() throws IOException {
-        fileProvider.close();
-        // 先停清扫线程，避免其与目录删除并发执行
-        sweepExecutor.shutdownNow();
-        tempFileStore.close();
+        try {
+            fileProvider.close();
+        } finally {
+            zipLogFileCache.close();
+            // 先停清扫线程，避免其与目录删除并发执行
+            sweepExecutor.shutdownNow();
+            tempFileStore.close();
+        }
     }
 
     public Lock getResultLock(String resultId) {
@@ -145,8 +153,9 @@ public class QueryResultService implements Closeable {
         }
         for (File logFile : logFiles) {
             try {
+                LogFileRef fileRef = zipLogFileCache.resolve(logFile);
                 // 增量在updateAndGet内部flush进磁盘索引，随后释放
-                scanService.updateAndGet(msg -> {}, logFile);
+                scanService.updateAndGet(msg -> {}, fileRef.dataFile, fileRef.sourceFile, fileRef.entryName, fileRef.fingerprint);
                 pendingIndexFiles.remove(logFile);
             } catch (Exception e) {
                 // 跨天瞬间新文件可能为空、或文件正被日志框架滚动；本文件失败不中断本轮其余文件
@@ -286,6 +295,21 @@ public class QueryResultService implements Closeable {
         QueryContext context = new QueryContext(queryParam, state.diagnostics);
         context.unfilteredUidSet.addAll(state.unfilteredUidSet);
         context.queryRanges.putAll(state.queryRanges);
+        if (!pageCompleted) {
+            for (File sourceFile : state.queryRanges.keySet()) {
+                if (!sourceFile.isFile()) {
+                    throw new LogException("续查时日志文件“" + sourceFile.getName() + "”已不存在，请重新查询");
+                }
+                LogFileRef fileRef = zipLogFileCache.resolve(sourceFile);
+                if (fileRef.isArchive()) {
+                    String previous = state.archiveFingerprints.get(sourceFile.getAbsolutePath());
+                    if (null != previous && !previous.equals(fileRef.fingerprint)) {
+                        throw new LogException("续查时压缩日志“" + sourceFile.getName() + "”已发生变化，请重新查询");
+                    }
+                }
+                context.logFileRefs.put(sourceFile, fileRef);
+            }
+        }
         context.unusedFilteredResults.addAll(state.unusedFilteredResults);
         context.returnedUidSet.addAll(state.returnedUidSet);
         context.uidTempMap.putAll(state.uidTempMap);
@@ -372,9 +396,11 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
-        LogIndexes indexes = getQueryIndexes(logFile, queryParam.isSyncScan(), context.msgList, context.diagnostics);
+        LogFileRef fileRef = zipLogFileCache.resolve(logFile);
+        context.logFileRefs.put(logFile, fileRef);
+        LogIndexes indexes = getQueryIndexes(fileRef, queryParam.isSyncScan(), context.msgList, context.diagnostics);
         // 补充索引的时间范围与滞后信息，便于用户判断索引是否严重过期
-        addIndexInfoMsg(logFile, indexes, context.msgList, context.diagnostics);
+        addIndexInfoMsg(logFile, fileRef.dataFile, indexes, context.msgList, context.diagnostics);
         QueryIndexes queryIndexes = QueryIndexes.getNew(logIndexService, indexes);
         context.indexesMap.put(logFile, indexes);
         // 设置待查询的范围
@@ -406,12 +432,14 @@ public class QueryResultService implements Closeable {
      * - 开启同步补扫：从磁盘恢复后增量补扫，保证数据新鲜<br/>
      * - 关闭(默认)：只读加载磁盘索引，无索引时交给refreshIndexes补建
      */
-    private LogIndexes getQueryIndexes(File logFile, boolean syncScan, List<String> msgs, QueryDiagnostics diagnostics) {
+    private LogIndexes getQueryIndexes(LogFileRef fileRef, boolean syncScan, List<String> msgs, QueryDiagnostics diagnostics) {
+        File logFile = fileRef.sourceFile;
         if (syncScan) {
             diagnostics.syncIndexScan();
             long startNanos = System.nanoTime();
             try {
-                LogIndexes scanned = logIndexService.updateAndGetIndexes(msgs::add, logFile);
+                LogIndexes scanned = logIndexService.updateAndGetIndexes(msgs::add, fileRef.dataFile,
+                        fileRef.sourceFile, fileRef.entryName, fileRef.fingerprint);
                 diagnostics.indexMiss();
                 msgs.add("“" + logFile.getName() + "”已同步建索引(扫描位置:" + scanned.scannedBytes + ")");
                 return scanned;
@@ -424,10 +452,12 @@ public class QueryResultService implements Closeable {
             }
         }
         // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
-        LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
+        LogIndexes indexes = logIndexService.restoreFromDisk(fileRef.dataFile, fileRef.sourceFile,
+                fileRef.entryName, fileRef.fingerprint);
         if (null == indexes) {
             diagnostics.indexMiss();
-            indexes = new LogIndexes(logCollectConfig, logFile);
+            indexes = new LogIndexes(logCollectConfig, fileRef.dataFile, fileRef.sourceFile,
+                    fileRef.entryName, fileRef.fingerprint);
             if (markPendingIndex(logFile, msgs)) {
                 diagnostics.pendingIndex();
             }
@@ -443,7 +473,12 @@ public class QueryResultService implements Closeable {
             if (result.indexesMap.containsKey(logFile)) {
                 continue;
             }
-            LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
+            LogFileRef fileRef = result.context.logFileRefs.get(logFile);
+            File dataFile = null != fileRef ? fileRef.dataFile : logFile;
+            File sourceFile = null != fileRef ? fileRef.sourceFile : logFile;
+            String entryName = null != fileRef ? fileRef.entryName : null;
+            String sourceFingerprint = null != fileRef ? fileRef.fingerprint : null;
+            LogIndexes indexes = logIndexService.restoreFromDisk(dataFile, sourceFile, entryName, sourceFingerprint);
             if (null == indexes) {
                 throw new LogException("续查时无法恢复“" + logFile.getName() + "”的磁盘索引，请重新查询");
             }
@@ -476,6 +511,7 @@ public class QueryResultService implements Closeable {
         pageState.pageSize = formalLogPacks.size();
         pageState.unfilteredUidSet.clear();
         pageState.queryRanges.clear();
+        pageState.archiveFingerprints.clear();
         pageState.unusedFilteredResults.clear();
         pageState.returnedUidSet.clear();
         pageState.uidTempMap.clear();
@@ -505,6 +541,11 @@ public class QueryResultService implements Closeable {
         state.diagnostics = result.context.diagnostics;
         state.unfilteredUidSet = new LinkedHashSet<>(result.context.unfilteredUidSet);
         state.queryRanges = new LinkedHashMap<>(result.context.queryRanges);
+        for (Map.Entry<File, LogFileRef> entry : result.context.logFileRefs.entrySet()) {
+            if (entry.getValue().isArchive() && result.context.queryRanges.containsKey(entry.getKey())) {
+                state.archiveFingerprints.put(entry.getKey().getAbsolutePath(), entry.getValue().fingerprint);
+            }
+        }
         state.unusedFilteredResults = new LinkedList<>(result.context.unusedFilteredResults);
         state.returnedUidSet = new HashSet<>(result.context.returnedUidSet);
         state.uidTempMap = new HashMap<>(result.context.uidTempMap);
@@ -526,7 +567,7 @@ public class QueryResultService implements Closeable {
     /**
      * 输出所用索引的时间范围与对文件的覆盖进度，便于用户判断索引是否严重过期
      */
-    private void addIndexInfoMsg(File logFile, LogIndexes indexes, List<String> msgs, QueryDiagnostics diagnostics) {
+    private void addIndexInfoMsg(File logFile, File dataFile, LogIndexes indexes, List<String> msgs, QueryDiagnostics diagnostics) {
         try {
             indexes.lock.lock();
             if (indexes.store.timeIndexEmpty()) {
@@ -536,7 +577,7 @@ public class QueryResultService implements Closeable {
             }
             String from = TimeUtils.fromMillis(indexes.store.timeFirstKey()).format(INDEX_TIME_FORMATTER);
             String to = TimeUtils.fromMillis(indexes.store.timeLastKey()).format(INDEX_TIME_FORMATTER);
-            long lagBytes = Math.max(0, logFile.length() - indexes.scannedBytes);
+            long lagBytes = Math.max(0, dataFile.length() - indexes.scannedBytes);
             String lagDesc = lagBytes > 0 ? "滞后文件末尾" + toReadableSize(lagBytes) : "已覆盖至文件末尾";
             msgs.add("“" + logFile.getName() + "”索引时间范围:" + from + " ~ " + to + "，" + lagDesc);
         } finally {

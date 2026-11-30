@@ -48,6 +48,9 @@ public class DiskIndexStore {
 
     private final LogCollectConfig config;
     private final File logFile;
+    private final File sourceFile;
+    private final String entryName;
+    private final String sourceFingerprint;
     private final String baseFile;
     /**
      * 首次flush前为null
@@ -61,9 +64,13 @@ public class DiskIndexStore {
     private final Map<String, LinkedList<FileRange>> uidDelta = new HashMap<>();
     private final Map<String, Map<String, Set<String>>> tagDelta = new HashMap<>();
 
-    private DiskIndexStore(LogCollectConfig config, File logFile, String baseFile, Meta meta) {
+    private DiskIndexStore(LogCollectConfig config, File logFile, File sourceFile, String entryName,
+                           String sourceFingerprint, String baseFile, Meta meta) {
         this.config = config;
         this.logFile = logFile;
+        this.sourceFile = sourceFile;
+        this.entryName = entryName;
+        this.sourceFingerprint = sourceFingerprint;
         this.baseFile = baseFile;
         this.meta = meta;
     }
@@ -71,7 +78,17 @@ public class DiskIndexStore {
     // ********************创建与恢复********************
 
     public static DiskIndexStore createNew(LogCollectConfig config, File logFile) {
-        return new DiskIndexStore(config, logFile, getBaseFile(config, logFile), null);
+        return createNew(config, logFile, logFile, null);
+    }
+
+    public static DiskIndexStore createNew(LogCollectConfig config, File logFile, File sourceFile, String entryName) {
+        return createNew(config, logFile, sourceFile, entryName, null);
+    }
+
+    public static DiskIndexStore createNew(LogCollectConfig config, File logFile, File sourceFile, String entryName,
+                                           String sourceFingerprint) {
+        return new DiskIndexStore(config, logFile, sourceFile, entryName, sourceFingerprint,
+                getBaseFile(config, logFile, sourceFile, entryName), null);
     }
 
     /**
@@ -80,7 +97,16 @@ public class DiskIndexStore {
      * 校验过程会读取日志首行，结果一并返回，供调用方避免重复IO
      */
     public static RestoreResult restore(LogCollectConfig config, File logFile) {
-        String base = getBaseFile(config, logFile);
+        return restore(config, logFile, logFile, null);
+    }
+
+    public static RestoreResult restore(LogCollectConfig config, File logFile, File sourceFile, String entryName) {
+        return restore(config, logFile, sourceFile, entryName, null);
+    }
+
+    public static RestoreResult restore(LogCollectConfig config, File logFile, File sourceFile, String entryName,
+                                        String sourceFingerprint) {
+        String base = getBaseFile(config, logFile, sourceFile, entryName);
         File metaFile = new File(base + META_SUFFIX);
         String firstLineText;
         try {
@@ -89,8 +115,8 @@ public class DiskIndexStore {
         } catch (Exception e) {
             return null; // 空文件或读取失败，无法校验也无法迁移
         }
-        if (!metaFile.isFile() && !tryMigrateRolledIndex(config, logFile, base, firstLineText)) {
-            deleteOtherIndexesForPath(logFile, base);
+        if (!metaFile.isFile() && (null != entryName || !tryMigrateRolledIndex(config, logFile, base, firstLineText))) {
+            deleteOtherIndexesForPath(sourceFile, entryName, base);
             return null;
         }
         Meta meta;
@@ -102,20 +128,20 @@ public class DiskIndexStore {
             return null;
         }
         try {
-            if (validate(meta, config, logFile, firstLineText, base)) {
-                return new RestoreResult(new DiskIndexStore(config, logFile, base, meta), firstLineText);
+            if (validate(meta, config, logFile, sourceFile, entryName, sourceFingerprint, firstLineText, base)) {
+                return new RestoreResult(new DiskIndexStore(config, logFile, sourceFile, entryName, sourceFingerprint, base, meta), firstLineText);
             }
         } catch (Exception ignored) {
             // 校验过程异常视为失效
         }
         deleteStoreFiles(base, meta.gen);
         deleteQuietly(metaFile);
-        deleteOtherIndexesForPath(logFile, base);
+        deleteOtherIndexesForPath(sourceFile, entryName, base);
         return null;
     }
 
-    private static void deleteOtherIndexesForPath(File logFile, String targetBase) {
-        String storeKey = getStoreKey(logFile);
+    private static void deleteOtherIndexesForPath(File sourceFile, String entryName, String targetBase) {
+        String storeKey = getStoreKey(sourceFile, entryName);
         File dir = new File(targetBase).getParentFile();
         File[] metas = null != dir ? dir.listFiles((d, name) ->
                 name.endsWith(META_SUFFIX) && isIndexBaseName(name.substring(0, name.length() - META_SUFFIX.length()))
@@ -129,7 +155,8 @@ public class DiskIndexStore {
                 continue;
             }
             Meta meta = loadMetaQuietly(metaFile);
-            if (null == meta || null == meta.logFilePath || !meta.logFilePath.equals(logFile.getAbsolutePath())) {
+            if (null == meta || null == meta.logFilePath || !meta.logFilePath.equals(sourceFile.getAbsolutePath())
+                    || !Objects.equals(meta.entryName, entryName)) {
                 continue;
             }
             deleteStoreFiles(oldBase, meta.gen);
@@ -162,7 +189,7 @@ public class DiskIndexStore {
             }
             for (File metaFile : metas) {
                 Meta meta = loadMetaQuietly(metaFile);
-                if (null == meta || null == meta.logFilePath || meta.gen < 1 || meta.scannedBytes != logFile.length()
+                if (null == meta || null == meta.logFilePath || null != meta.entryName || meta.gen < 1 || meta.scannedBytes != logFile.length()
                         || !configMd5.equals(meta.configMd5) || !firstLineText.equals(meta.firstLineText)) {
                     continue;
                 }
@@ -295,7 +322,9 @@ public class DiskIndexStore {
         newMeta.scannedBytes = scannedBytes;
         newMeta.configMd5 = calcConfigMd5();
         newMeta.firstLineText = firstLineText;
-        newMeta.logFilePath = logFile.getAbsolutePath();
+        newMeta.logFilePath = sourceFile.getAbsolutePath();
+        newMeta.entryName = entryName;
+        newMeta.sourceFingerprint = sourceFingerprint;
         newMeta.uidTempMap = new HashMap<>(uidTempMap);
         writeMeta(newMeta);
         this.meta = newMeta;
@@ -892,8 +921,12 @@ public class DiskIndexStore {
         }
     }
 
-    private static boolean validate(Meta meta, LogCollectConfig config, File logFile, String firstLineText, String baseFile) throws Exception {
-        if (!meta.logFilePath.equals(logFile.getAbsolutePath())
+    private static boolean validate(Meta meta, LogCollectConfig config, File logFile, File sourceFile,
+                                    String entryName, String sourceFingerprint, String firstLineText,
+                                    String baseFile) throws Exception {
+        if (!meta.logFilePath.equals(sourceFile.getAbsolutePath())
+                || !Objects.equals(meta.entryName, entryName)
+                || !Objects.equals(meta.sourceFingerprint, sourceFingerprint)
                 || !meta.configMd5.equals(calcConfigMd5(config))
                 || !meta.firstLineText.equals(firstLineText)
                 || meta.scannedBytes < 0 || meta.scannedBytes > logFile.length()
@@ -922,19 +955,31 @@ public class DiskIndexStore {
      * 索引组key：日志绝对路径的md5；日期仅用于文件名展示，跨天滚动通过索引迁移复用
      */
     public static String getStoreKey(File logFile) {
+        return getStoreKey(logFile, null);
+    }
+
+    public static String getStoreKey(File sourceFile, String entryName) {
         try {
-            return BDCipherUtils.calculateMd5(logFile.getAbsolutePath());
+            String identity = sourceFile.getAbsolutePath();
+            if (null != entryName) {
+                identity += "\n" + entryName;
+            }
+            return BDCipherUtils.calculateMd5(identity);
         } catch (Exception e) {
             throw new LogException(e);
         }
     }
 
     public static String getIndexBaseName(LogCollectConfig config, File logFile) {
-        return readIndexDate(config, logFile) + "_" + getStoreKey(logFile);
+        return getIndexBaseName(config, logFile, logFile, null);
     }
 
-    private static String getBaseFile(LogCollectConfig config, File logFile) {
-        return new File(getIndexDir(config, logFile), getIndexBaseName(config, logFile)).getAbsolutePath();
+    public static String getIndexBaseName(LogCollectConfig config, File logFile, File sourceFile, String entryName) {
+        return readIndexDate(config, logFile) + "_" + getStoreKey(sourceFile, entryName);
+    }
+
+    private static String getBaseFile(LogCollectConfig config, File logFile, File sourceFile, String entryName) {
+        return new File(getIndexDir(config, sourceFile), getIndexBaseName(config, logFile, sourceFile, entryName)).getAbsolutePath();
     }
 
     private static String readIndexDate(LogCollectConfig config, File logFile) {
@@ -1220,6 +1265,8 @@ public class DiskIndexStore {
         String configMd5;
         String firstLineText;
         String logFilePath;
+        String entryName;
+        String sourceFingerprint;
         Map<String, LogPack> uidTempMap;
     }
 

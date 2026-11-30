@@ -84,7 +84,9 @@ public class DayBasedRollingFileProvider implements FileProvider {
     private void addMultiDayFiles(Set<File> logFiles, FileParam param) {
         File dir = new File(dirToScan);
         File[] candidates = dir.listFiles(file -> file.isFile()
-                && (file.getName().equals(logTodayFileName) || logHistoryFileNamePattern.matcher(file.getName()).matches()));
+                && (file.getName().equals(logTodayFileName) || logHistoryFileNamePattern.matcher(file.getName()).matches()
+                    || logHistoryFileNamePattern.matcher(stripZipSuffix(file.getName())).matches())
+                && !isZipFile(file));
         if (null == candidates) {
             return;
         }
@@ -199,7 +201,22 @@ public class DayBasedRollingFileProvider implements FileProvider {
         File file = new File(dirToScan, fileName);
         if (file.exists()) {
             logFiles.add(file);
+            return;
         }
+        if (!fileName.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            File zipFile = new File(dirToScan, fileName + ".zip");
+            if (zipFile.isFile()) {
+                logFiles.add(zipFile);
+            }
+        }
+    }
+
+    private static boolean isZipFile(File file) {
+        return file.getName().toLowerCase(Locale.ROOT).endsWith(".zip");
+    }
+
+    private static String stripZipSuffix(String name) {
+        return isZipFile(new File(name)) ? name.substring(0, name.length() - 4) : name;
     }
 
     private String toFileName(String template, LocalDate date) {

@@ -26,6 +26,7 @@ public class QueryResultState implements Serializable {
     public QueryDiagnostics diagnostics = new QueryDiagnostics();
     public Set<String> unfilteredUidSet = new LinkedHashSet<>();
     public Map<File, List<FileRange>> queryRanges = new LinkedHashMap<>();
+    public Map<String, String> archiveFingerprints = new LinkedHashMap<>();
     public List<LogPack> unusedFilteredResults = new LinkedList<>();
     public Set<String> returnedUidSet = new HashSet<>();
     public Map<String, LogPack> uidTempMap = new HashMap<>();

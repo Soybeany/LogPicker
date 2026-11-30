@@ -23,14 +23,24 @@ public class ScanService {
     }
 
     public LogIndexes updateAndGet(MsgRecorder recorder, File logFile) {
-        return scanFile(recorder, logFile);
+        return scanFile(recorder, logFile, logFile, null, null);
+    }
+
+    public LogIndexes updateAndGet(MsgRecorder recorder, File logFile, File sourceFile, String entryName) {
+        return scanFile(recorder, logFile, sourceFile, entryName, null);
+    }
+
+    public LogIndexes updateAndGet(MsgRecorder recorder, File logFile, File sourceFile, String entryName,
+                                   String sourceFingerprint) {
+        return scanFile(recorder, logFile, sourceFile, entryName, sourceFingerprint);
     }
 
     // ********************内部方法********************
 
-    private LogIndexes scanFile(MsgRecorder recorder, File file) {
+    private LogIndexes scanFile(MsgRecorder recorder, File file, File sourceFile, String entryName,
+                                String sourceFingerprint) {
         try {
-            return logIndexService.updateAndGetIndexes(recorder, file);
+            return logIndexService.updateAndGetIndexes(recorder, file, sourceFile, entryName, sourceFingerprint);
         } catch (Exception e) {
             throw new LogException("日志文件扫描异常:" + e.getMessage());
         }

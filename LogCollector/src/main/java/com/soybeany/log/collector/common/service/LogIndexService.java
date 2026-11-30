@@ -65,12 +65,24 @@ public class LogIndexService extends BaseScanService<LogIndexes> {
 
     @Override
     public LogIndexes onGetNewUnit(LogCollectConfig logCollectConfig, File logFile) {
-        return new LogIndexes(logCollectConfig, logFile);
+        return onGetNewUnit(logCollectConfig, logFile, logFile, null, null);
+    }
+
+    @Override
+    protected LogIndexes onGetNewUnit(LogCollectConfig logCollectConfig, File logFile, File sourceFile,
+                                      String entryName, String sourceFingerprint) {
+        return new LogIndexes(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint);
     }
 
     @Override
     protected LogIndexes onLoadSnapshot(LogCollectConfig logCollectConfig, File logFile) {
         return LogIndexes.restore(logCollectConfig, logFile);
+    }
+
+    @Override
+    protected LogIndexes onLoadSnapshot(LogCollectConfig logCollectConfig, File logFile, File sourceFile,
+                                        String entryName, String sourceFingerprint) {
+        return LogIndexes.restore(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint);
     }
 
     @Override
@@ -92,11 +104,28 @@ public class LogIndexService extends BaseScanService<LogIndexes> {
         return updateAndGetUnit("索引", recorder, file);
     }
 
+    public LogIndexes updateAndGetIndexes(MsgRecorder recorder, File file, File sourceFile, String entryName) throws IOException {
+        return updateAndGetIndexes(recorder, file, sourceFile, entryName, null);
+    }
+
+    public LogIndexes updateAndGetIndexes(MsgRecorder recorder, File file, File sourceFile, String entryName,
+                                          String sourceFingerprint) throws IOException {
+        return updateAndGetUnit("索引", recorder, file, sourceFile, entryName, sourceFingerprint);
+    }
+
     /**
      * 只读方式从磁盘恢复索引单元，无有效磁盘索引时返回null
      */
     public LogIndexes restoreFromDisk(File file) {
         return LogIndexes.restore(logCollectConfig, file);
+    }
+
+    public LogIndexes restoreFromDisk(File file, File sourceFile, String entryName) {
+        return restoreFromDisk(file, sourceFile, entryName, null);
+    }
+
+    public LogIndexes restoreFromDisk(File file, File sourceFile, String entryName, String sourceFingerprint) {
+        return LogIndexes.restore(logCollectConfig, file, sourceFile, entryName, sourceFingerprint);
     }
 
     public void indexTagAndUid(Map<String, LinkedList<FileRange>> uidRanges, Map<String, Map<String, Set<String>>> tagUidMap, LogPack logPack, boolean append) {

@@ -11,6 +11,8 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.Collections;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -103,6 +105,20 @@ class DayBasedRollingFileProviderTest {
         Set<File> files = newProvider().onGetFiles(param("2026-11-27 23:59:00", "2026-11-27 23:59:59"));
 
         assertEquals(Collections.singleton(multiDay), files, "末尾存在大量非日志行时仍应找到最后一条可解析记录");
+    }
+
+    @Test
+    void testFindsHistoricalZipByArchiveNameWithoutExtracting() throws Exception {
+        File zip = new File(dir, "app.log.2026-11-25.log.zip");
+        try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(zip.toPath()))) {
+            output.putNextEntry(new ZipEntry("payload.log"));
+            output.write("2026-11-25 12:00:00 INFO t u25 {c}-zip\r\n".getBytes(StandardCharsets.UTF_8));
+            output.closeEntry();
+        }
+
+        Set<File> files = newProvider().onGetFiles(param("2026-11-25 00:00:00", "2026-11-25 23:59:59"));
+
+        assertEquals(Collections.singleton(zip), files, "应按压缩包文件名日期发现ZIP，发现阶段不应解压");
     }
 
     private DayBasedRollingFileProvider newProvider() {

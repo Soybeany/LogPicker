@@ -27,14 +27,24 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
     }
 
     protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, File file) throws IOException {
+        return updateAndGetUnit(unitDesc, recorder, file, file, null);
+    }
+
+    protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, File file, File sourceFile, String entryName) throws IOException {
+        return updateAndGetUnit(unitDesc, recorder, file, sourceFile, entryName, null);
+    }
+
+    protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, File file, File sourceFile,
+                                    String entryName, String sourceFingerprint) throws IOException {
+        File displayFile = null != sourceFile ? sourceFile : file;
         // 得到索引
-        Unit unit = getUnit(unitDesc, recorder, file);
+        Unit unit = getUnit(unitDesc, recorder, file, sourceFile, entryName, sourceFingerprint);
         try {
             unit.lock.lock();
             long startByte = unit.scannedBytes;
             // 若索引已是最新，则不再更新
             if (file.length() == startByte) {
-                recorder.write("“" + file.getName() + "”的" + unitDesc + "不需更新(" + startByte + ")");
+                recorder.write("“" + displayFile.getName() + "”的" + unitDesc + "不需更新(" + startByte + ")");
                 return unit;
             }
             // 更新索引
@@ -54,7 +64,7 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
             // 扫描期间日志发生滚动(重命名并新建同名文件)时，已打开的句柄读到的仍是旧内容，
             // 不能把旧内容的扫描进度写进新文件的索引；丢弃本次结果，等下次刷新重建
             if (isFileReplaced(file, fileKeyBefore, readPointer)) {
-                recorder.write("“" + file.getName() + "”在扫描期间发生滚动，本次扫描结果丢弃，等待下次刷新");
+                recorder.write("“" + displayFile.getName() + "”在扫描期间发生滚动，本次扫描结果丢弃，等待下次刷新");
                 return unit;
             }
             // 扫描完成后将增量归并进磁盘索引，随后释放增量内存。
@@ -65,13 +75,13 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
                     indexes.store.flush(readPointer, indexes.firstLineText, unit.uidTempMap);
                     unit.scannedBytes = readPointer;
                 } catch (Exception e) {
-                    recorder.write("“" + file.getName() + "”的" + unitDesc + "写入磁盘索引失败，本次扫描进度不提交:" + e.getMessage());
+                    recorder.write("“" + displayFile.getName() + "”的" + unitDesc + "写入磁盘索引失败，本次扫描进度不提交:" + e.getMessage());
                 }
             } else {
                 unit.scannedBytes = readPointer;
             }
             long spendTime = System.currentTimeMillis() - startTime;
-            recorder.write("“" + file.getName() + "”的" + unitDesc + "已更新(" + startByte + "~" + unit.scannedBytes + ")，耗时" + spendTime + "ms");
+            recorder.write("“" + displayFile.getName() + "”的" + unitDesc + "已更新(" + startByte + "~" + unit.scannedBytes + ")，耗时" + spendTime + "ms");
             return unit;
         } finally {
             unit.lock.unlock();
@@ -102,14 +112,19 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
         }
     }
 
-    private synchronized Unit getUnit(String unitDesc, MsgRecorder recorder, File file) {
+    private synchronized Unit getUnit(String unitDesc, MsgRecorder recorder, File file, File sourceFile,
+                                      String entryName, String sourceFingerprint) {
         // 尝试从磁盘索引恢复，避免全量扫描
-        Unit unit = onLoadSnapshot(logCollectConfig, file);
+        Unit unit = null != entryName
+                ? onLoadSnapshot(logCollectConfig, file, sourceFile, entryName, sourceFingerprint)
+                : onLoadSnapshot(logCollectConfig, file);
         if (null != unit) {
-            recorder.write("“" + file.getName() + "”的" + unitDesc + "已从磁盘索引恢复(扫描位置:" + unit.scannedBytes + ")");
+            recorder.write("“" + (null != sourceFile ? sourceFile : file).getName() + "”的" + unitDesc + "已从磁盘索引恢复(扫描位置:" + unit.scannedBytes + ")");
             return unit;
         }
-        return onGetNewUnit(logCollectConfig, file);
+        return null != entryName
+                ? onGetNewUnit(logCollectConfig, file, sourceFile, entryName, sourceFingerprint)
+                : onGetNewUnit(logCollectConfig, file);
     }
 
     /**
@@ -117,6 +132,16 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
      */
     protected Unit onLoadSnapshot(LogCollectConfig config, File file) {
         return null;
+    }
+
+    protected Unit onLoadSnapshot(LogCollectConfig config, File file, File sourceFile, String entryName,
+                                  String sourceFingerprint) {
+        return null;
+    }
+
+    protected Unit onGetNewUnit(LogCollectConfig config, File file, File sourceFile, String entryName,
+                                String sourceFingerprint) {
+        return onGetNewUnit(config, file);
     }
 
 }

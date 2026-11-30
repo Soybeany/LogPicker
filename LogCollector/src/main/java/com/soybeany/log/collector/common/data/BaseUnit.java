@@ -28,6 +28,21 @@ public class BaseUnit implements Serializable {
     public final File logFile;
 
     /**
+     * 日志源文件；ZIP日志时为压缩包，普通日志与logFile相同
+     */
+    public final File sourceFile;
+
+    /**
+     * ZIP内Entry名称；普通日志为null
+     */
+    public final String entryName;
+
+    /**
+     * ZIP源文件指纹，用于识别同名压缩包内容变化
+     */
+    public final String sourceFingerprint;
+
+    /**
      * 已扫描的字节数
      */
     public long scannedBytes;
@@ -74,14 +89,25 @@ public class BaseUnit implements Serializable {
     // ********************普通方法区********************
 
     public BaseUnit(LogCollectConfig logCollectConfig, File logFile) {
-        this(logCollectConfig, logFile, getConfigMd5(logCollectConfig), readFirstLine(logFile, logCollectConfig.logCharset));
+        this(logCollectConfig, logFile, logFile, null, null, getConfigMd5(logCollectConfig), readFirstLine(logFile, logCollectConfig.logCharset));
     }
 
-    /**
-     * 供子类传入已计算好的configMd5与首行文本，避免重复计算/IO
-     */
-    protected BaseUnit(LogCollectConfig logCollectConfig, File logFile, String configMd5, String firstLineText) {
+    protected BaseUnit(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName) {
+        this(logCollectConfig, logFile, sourceFile, entryName, null);
+    }
+
+    protected BaseUnit(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName,
+                       String sourceFingerprint) {
+        this(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint,
+                getConfigMd5(logCollectConfig), readFirstLine(logFile, logCollectConfig.logCharset));
+    }
+
+    protected BaseUnit(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName,
+                       String sourceFingerprint, String configMd5, String firstLineText) {
         this.logFile = logFile;
+        this.sourceFile = sourceFile;
+        this.entryName = entryName;
+        this.sourceFingerprint = sourceFingerprint;
         this.configMd5 = configMd5;
         this.firstLineText = firstLineText;
     }

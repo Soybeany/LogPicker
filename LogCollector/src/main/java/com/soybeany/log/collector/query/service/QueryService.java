@@ -229,7 +229,7 @@ public class QueryService implements Closeable {
             Map.Entry<File, List<FileRange>> entry = iterator.next();
             File file = entry.getKey();
             List<FileRange> ranges = entry.getValue();
-            LogPackLoader<RangesLogLineLoader> loader = getLoader(loaderMap, file, result.context.uidTempMap, ranges);
+            LogPackLoader<RangesLogLineLoader> loader = getLoader(result, loaderMap, file, result.context.uidTempMap, ranges);
             LogPack logPack;
             while (needMore && null != (logPack = loader.loadNextCompleteLogPack())) {
                 result.context.diagnostics.loadedLogPack();
@@ -314,7 +314,7 @@ public class QueryService implements Closeable {
             if (ranges.isEmpty()) {
                 continue;
             }
-            LogPackLoader<RangesLogLineLoader> loader = getLoader(loaderMap, file, uidMap, ranges);
+            LogPackLoader<RangesLogLineLoader> loader = getLoader(queryResult, loaderMap, file, uidMap, ranges);
             LogPack logPack;
             while (null != (logPack = loader.loadNextCompleteLogPack())) {
                 queryResult.context.diagnostics.loadedLogPack();
@@ -343,10 +343,13 @@ public class QueryService implements Closeable {
         return needMore;
     }
 
-    private LogPackLoader<RangesLogLineLoader> getLoader(Map<File, LogPackLoader<RangesLogLineLoader>> loaderMap, File file, Map<String, LogPack> uidMap, List<FileRange> ranges) throws IOException {
+    private LogPackLoader<RangesLogLineLoader> getLoader(QueryResult result, Map<File, LogPackLoader<RangesLogLineLoader>> loaderMap,
+                                                         File file, Map<String, LogPack> uidMap, List<FileRange> ranges) throws IOException {
         LogPackLoader<RangesLogLineLoader> loader = loaderMap.get(file);
         if (null == loader) {
-            RangesLogLineLoader lineLoader = new RangesLogLineLoader(file, logCollectConfig.logCharset,
+            File dataFile = result.context.logFileRefs.containsKey(file)
+                    ? result.context.logFileRefs.get(file).dataFile : file;
+            RangesLogLineLoader lineLoader = new RangesLogLineLoader(dataFile, logCollectConfig.logCharset,
                     logCollectConfig.lineParsePattern, logCollectConfig.tagParsePattern, logCollectConfig.lineTimeFormatter);
             loader = new LogPackLoader<>(lineLoader, logCollectConfig.noUidPlaceholder, logCollectConfig.maxLinesPerResultWithNoUid, uidMap);
             loaderMap.put(file, loader);

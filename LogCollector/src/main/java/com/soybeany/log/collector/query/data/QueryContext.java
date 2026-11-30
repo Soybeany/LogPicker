@@ -1,6 +1,7 @@
 package com.soybeany.log.collector.query.data;
 
 import com.soybeany.log.collector.common.data.LogIndexes;
+import com.soybeany.log.collector.common.model.LogFileRef;
 import com.soybeany.log.collector.query.processor.LogFilter;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.model.LogPack;
@@ -30,6 +31,10 @@ public class QueryContext {
      * 使用到的索引
      */
     public final Map<File, LogIndexes> indexesMap = new LinkedHashMap<>();
+    /**
+     * 源文件到实际读取文件的映射，ZIP日志在此解压到临时文件
+     */
+    public final Map<File, LogFileRef> logFileRefs = new LinkedHashMap<>();
     /**
      * 未经过滤的uid记录
      */

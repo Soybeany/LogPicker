@@ -19,12 +19,22 @@ public class LogIndexes extends BaseUnit {
     public final DiskIndexStore store;
 
     public LogIndexes(LogCollectConfig logCollectConfig, File logFile) {
-        super(logCollectConfig, logFile);
-        this.store = DiskIndexStore.createNew(logCollectConfig, logFile);
+        this(logCollectConfig, logFile, logFile, null);
     }
 
-    LogIndexes(LogCollectConfig logCollectConfig, File logFile, DiskIndexStore store, String firstLineText) {
-        super(logCollectConfig, logFile, getConfigMd5(logCollectConfig), firstLineText);
+    public LogIndexes(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName) {
+        this(logCollectConfig, logFile, sourceFile, entryName, null);
+    }
+
+    public LogIndexes(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName,
+                      String sourceFingerprint) {
+        super(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint);
+        this.store = DiskIndexStore.createNew(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint);
+    }
+
+    LogIndexes(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName,
+               String sourceFingerprint, DiskIndexStore store, String firstLineText) {
+        super(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint, getConfigMd5(logCollectConfig), firstLineText);
         this.store = store;
     }
 
@@ -33,11 +43,20 @@ public class LogIndexes extends BaseUnit {
      * 首行文本复用store校验时读取的结果，避免重复IO
      */
     public static LogIndexes restore(LogCollectConfig logCollectConfig, File logFile) {
-        DiskIndexStore.RestoreResult restored = DiskIndexStore.restore(logCollectConfig, logFile);
+        return restore(logCollectConfig, logFile, logFile, null);
+    }
+
+    public static LogIndexes restore(LogCollectConfig logCollectConfig, File logFile, File sourceFile, String entryName) {
+        return restore(logCollectConfig, logFile, sourceFile, entryName, null);
+    }
+
+    public static LogIndexes restore(LogCollectConfig logCollectConfig, File logFile, File sourceFile,
+                                     String entryName, String sourceFingerprint) {
+        DiskIndexStore.RestoreResult restored = DiskIndexStore.restore(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint);
         if (null == restored) {
             return null;
         }
-        LogIndexes indexes = new LogIndexes(logCollectConfig, logFile, restored.store, restored.firstLineText);
+        LogIndexes indexes = new LogIndexes(logCollectConfig, logFile, sourceFile, entryName, sourceFingerprint, restored.store, restored.firstLineText);
         indexes.scannedBytes = restored.store.getScannedBytes();
         indexes.uidTempMap.putAll(restored.store.getUidTempMap());
         return indexes;
