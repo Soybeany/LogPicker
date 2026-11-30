@@ -1,6 +1,7 @@
 package com.soybeany.log.collector.query.provider;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
+import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.core.model.Constants;
 import com.soybeany.log.core.model.LogException;
@@ -45,6 +46,11 @@ public class DayBasedRollingFileProvider implements FileProvider {
         this.logHistoryFileName = Optional.ofNullable(logHistoryFileName).orElseThrow(() -> new LogException("logHistoryFileName不能为null"));
         this.config = Optional.ofNullable(config).orElseThrow(() -> new LogException("日志解析配置不能为null"));
         this.logHistoryFileNamePattern = toHistoryFileNamePattern(logHistoryFileName);
+    }
+
+    @Override
+    public Set<File> onGetIndexDirs() {
+        return Collections.singleton(DiskIndexStore.getIndexDir(config, new File(dirToScan, logTodayFileName)));
     }
 
     @Override

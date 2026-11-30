@@ -5,6 +5,7 @@ import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.model.LogFileRef;
 import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.exporter.DirectReadLogExporter;
+import com.soybeany.log.collector.query.provider.DayBasedRollingFileProvider;
 import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.ResultInfo;
@@ -15,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -157,6 +159,66 @@ class ZipLogQueryTest {
     }
 
     @Test
+    void testRecentZipIsIndexedAndSweptAfterSourceDeletion() throws Exception {
+        LocalDate date = LocalDate.now().minusDays(1);
+        String time = date + " 12:00:00";
+        File zip = writeZip(new File(dir, "app.log." + date + ".log.zip"), new String[]{
+                time + " INFO t u1 {c}-TAG-border_start-",
+                time + " INFO t u1 {c}-automatic-zip",
+                time + " INFO t u1 {c}-TAG-border_end-",
+        });
+        LogCollectConfig config = newConfig();
+        DayBasedRollingFileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
+                "app.log", "app.log.<?yyyy-MM-dd?>.log", config);
+        service = LogCollector.query(config).build(provider);
+        File indexDir = provider.onGetIndexDirs().iterator().next();
+
+        service.refreshIndexes(3);
+        assertEquals(1, indexMetas(indexDir).length, "近3天刷新应自动解压ZIP并建立索引");
+        service.sweepFiles(3);
+        assertEquals(1, indexMetas(indexDir).length, "刷新窗口内的ZIP索引应保留");
+
+        File[] extracted = new File[1];
+        Map<String, String[]> queryParam = new HashMap<>();
+        queryParam.put("fromTime", new String[]{time});
+        queryParam.put("toTime", new String[]{date + " 12:01:00"});
+        String content = service.simpleQueryWithMultiValueParam(queryParam, result -> {
+            extracted[0] = result.context.logFileRefs.get(zip).dataFile;
+            return new DirectReadLogExporter().export(result);
+        });
+        assertTrue(content.contains("automatic-zip"));
+        assertTrue(extracted[0].isFile(), "查询应使用自动刷新解压出的文件");
+
+        assertTrue(zip.delete(), "模拟历史ZIP被日志框架删除");
+        service.sweepFiles(3);
+        assertEquals(0, indexMetas(indexDir).length, "源ZIP删除后应立即清扫索引，无需等待1小时");
+        service.close();
+        assertFalse(extracted[0].exists(), "服务关闭后应清理解压产物");
+    }
+
+    @Test
+    void testZipIndexIsSweptWhenOutsideRefreshWindow() throws Exception {
+        LocalDate date = LocalDate.now().minusDays(4);
+        File zip = writeZip(new File(dir, "app.log." + date + ".log.zip"), new String[]{
+                date + " 12:00:00 INFO t u1 {c}-TAG-border_start-",
+                date + " 12:00:01 INFO t u1 {c}-old-zip",
+                date + " 12:00:02 INFO t u1 {c}-TAG-border_end-",
+        });
+        LogCollectConfig config = newConfig();
+        DayBasedRollingFileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
+                "app.log", "app.log.<?yyyy-MM-dd?>.log", config);
+        service = LogCollector.query(config).build(provider);
+        File indexDir = provider.onGetIndexDirs().iterator().next();
+
+        service.refreshIndexes(5);
+        assertEquals(1, indexMetas(indexDir).length, "扩大刷新窗口应能建立历史ZIP索引");
+
+        service.sweepFiles(3);
+        assertTrue(zip.isFile(), "测试应保持源ZIP存在");
+        assertEquals(0, indexMetas(indexDir).length, "ZIP超出近3天窗口后应删除索引");
+    }
+
+    @Test
     void testCorruptZipIsReportedWithoutBlockingResult() throws Exception {
         File zip = new File(dir, "broken.zip");
         Files.write(zip.toPath(), "not a zip file".getBytes(StandardCharsets.UTF_8));
@@ -170,10 +232,19 @@ class ZipLogQueryTest {
     }
 
     private QueryService newService(File zip) {
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8");
+        LogCollectConfig config = newConfig();
         FileProvider provider = param -> Collections.singleton(zip);
         return LogCollector.query(config).build(provider);
+    }
+
+    private LogCollectConfig newConfig() {
+        return new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
+                .withLogCharset("UTF-8");
+    }
+
+    private File[] indexMetas(File indexDir) {
+        File[] files = indexDir.listFiles(file -> file.isFile() && file.getName().endsWith(".meta"));
+        return null == files ? new File[0] : files;
     }
 
     private Map<String, String[]> param(boolean syncScan, int countLimit) {

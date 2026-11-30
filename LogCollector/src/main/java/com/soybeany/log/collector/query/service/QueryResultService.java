@@ -56,6 +56,7 @@ public class QueryResultService implements Closeable {
      * 查询时发现"无磁盘索引"的文件登记于此，由下一轮刷新在后台补建，请求线程不扫描
      */
     private final Set<File> pendingIndexFiles = ConcurrentHashMap.newKeySet();
+    private final Set<File> knownIndexDirs = ConcurrentHashMap.newKeySet();
     /**
      * 待补建队列上限，避免异常查询把大量历史文件压进后台刷新
      */
@@ -152,6 +153,7 @@ public class QueryResultService implements Closeable {
             }
         }
         for (File logFile : logFiles) {
+            knownIndexDirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             try {
                 LogFileRef fileRef = zipLogFileCache.resolve(logFile);
                 // 增量在updateAndGet内部flush进磁盘索引，随后释放
@@ -165,7 +167,7 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 清扫过期的查询结果临时文件与孤儿索引文件(幂等，可重复调用)。<br/>
+     * 清扫过期的查询结果临时文件、孤儿索引与刷新窗口外的ZIP索引(幂等，可重复调用)。<br/>
      * 与refreshIndexes相互独立，可并行执行：资源无交集，且索引清扫仅针对
      * 超过阈值(1小时)的残留文件，不会误删并发flush正在写入的文件
      */
@@ -226,12 +228,19 @@ public class QueryResultService implements Closeable {
      */
     private void sweepIndexDirs(List<File> logFiles) {
         try {
-            Set<File> dirs = new LinkedHashSet<>();
+            Set<File> dirs = new LinkedHashSet<>(fileProvider.onGetIndexDirs());
+            if (null != logCollectConfig.indexSnapshotDir && !logCollectConfig.indexSnapshotDir.isEmpty()) {
+                dirs.add(new File(logCollectConfig.indexSnapshotDir));
+            }
+            dirs.addAll(knownIndexDirs);
+            Set<File> retainedFiles = new HashSet<>(logFiles);
+            retainedFiles.addAll(pendingIndexFiles);
             for (File logFile : logFiles) {
                 dirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             }
+            knownIndexDirs.addAll(dirs);
             for (File dir : dirs) {
-                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS);
+                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS, retainedFiles);
             }
         } catch (Exception ignored) {
             // 清扫失败不影响刷新主流程
@@ -351,6 +360,7 @@ public class QueryResultService implements Closeable {
         Map<File, QueryIndexes> indexesMap = new LinkedHashMap<>();
         startNanos = System.nanoTime();
         for (File logFile : logFiles) {
+            knownIndexDirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             if (!logFile.isFile()) {
                 diagnostics.indexMiss();
                 diagnostics.fileIssue(logFile.getAbsolutePath(), "文件不存在或不是普通文件");

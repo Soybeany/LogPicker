@@ -121,6 +121,26 @@ class DayBasedRollingFileProviderTest {
         assertEquals(Collections.singleton(zip), files, "应按压缩包文件名日期发现ZIP，发现阶段不应解压");
     }
 
+    @Test
+    void testProvidesIndexDirWithoutMatchingLogFiles() {
+        DayBasedRollingFileProvider provider = newProvider();
+
+        assertEquals(Collections.singleton(new File(dir, "logpicker-index")), provider.onGetIndexDirs(),
+                "没有命中日志文件时也应能发现索引目录，以便清扫窗口外索引");
+    }
+
+    @Test
+    void testProvidesConfiguredIndexDir() {
+        File snapshotDir = new File(dir, "snapshots");
+        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, "^TAG-(?<key>.+?)-(?<value>.*)", TIME_FORMAT)
+                .withLogCharset("UTF-8")
+                .withIndexSnapshotDir(snapshotDir.getAbsolutePath());
+        DayBasedRollingFileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
+                TODAY_FILE, HISTORY_TEMPLATE, config);
+
+        assertEquals(Collections.singleton(snapshotDir), provider.onGetIndexDirs());
+    }
+
     private DayBasedRollingFileProvider newProvider() {
         LogCollectConfig config = new LogCollectConfig(LINE_REGEX, "^TAG-(?<key>.+?)-(?<value>.*)", TIME_FORMAT)
                 .withLogCharset("UTF-8");
