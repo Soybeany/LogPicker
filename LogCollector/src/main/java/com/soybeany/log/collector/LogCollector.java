@@ -2,15 +2,12 @@ package com.soybeany.log.collector;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.service.RangeService;
-import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.factory.KeyContainsModuleFactory;
 import com.soybeany.log.collector.query.factory.ModuleFactory;
 import com.soybeany.log.collector.query.factory.TagContainsModuleFactory;
 import com.soybeany.log.collector.query.factory.UidModuleFactory;
 import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.collector.query.service.QueryService;
-import com.soybeany.util.cache.IDataHolder;
-import com.soybeany.util.cache.StdMemDataHolder;
 
 import java.util.LinkedList;
 import java.util.List;
@@ -30,12 +27,10 @@ public class LogCollector {
     public static class QueryBuilder {
         private final LogCollectConfig logCollectConfig;
         private final List<ModuleFactory> factories = new LinkedList<>();
-        private IDataHolder<QueryResult> resultHolder;
 
         public QueryBuilder(LogCollectConfig logCollectConfig) {
             this.logCollectConfig = logCollectConfig;
             setupDefaultModuleFactories();
-            setupDefaultDataHolder();
         }
 
         public QueryBuilder moduleFactories(List<ModuleFactory> factories) {
@@ -49,25 +44,14 @@ public class LogCollector {
             return this;
         }
 
-        public QueryBuilder resultHolder(IDataHolder<QueryResult> holder) {
-            this.resultHolder = holder;
-            return this;
-        }
-
         public QueryService build(FileProvider fileProvider) {
-            return new QueryService(logCollectConfig, fileProvider, factories, resultHolder);
+            return new QueryService(logCollectConfig, fileProvider, factories);
         }
 
         private void setupDefaultModuleFactories() {
             factories.add(new KeyContainsModuleFactory());
             factories.add(new TagContainsModuleFactory(logCollectConfig));
             factories.add(new UidModuleFactory(new RangeService(logCollectConfig)));
-        }
-
-        private void setupDefaultDataHolder() {
-            if (logCollectConfig.maxResultRetain > 0) {
-                resultHolder = new StdMemDataHolder<>(logCollectConfig.maxResultRetain);
-            }
         }
     }
 

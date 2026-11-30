@@ -25,7 +25,7 @@ public class QueryContext {
     /**
      * 查询诊断信息
      */
-    public final QueryDiagnostics diagnostics = new QueryDiagnostics();
+    public final QueryDiagnostics diagnostics;
     /**
      * 使用到的索引
      */
@@ -62,7 +62,12 @@ public class QueryContext {
     public final List<String> msgList = new LinkedList<>();
 
     public QueryContext(QueryParam queryParam) {
+        this(queryParam, new QueryDiagnostics());
+    }
+
+    public QueryContext(QueryParam queryParam, QueryDiagnostics diagnostics) {
         this.queryParam = queryParam;
+        this.diagnostics = diagnostics;
     }
 
 }

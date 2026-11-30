@@ -3,14 +3,11 @@ package com.soybeany.log.collector.common;
 import com.soybeany.log.collector.LogCollector;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.query.data.FileParam;
-import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.exporter.BaseLogExporter;
 import com.soybeany.log.collector.query.provider.DayBasedRollingFileProvider;
 import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.collector.query.service.QueryService;
 import com.soybeany.log.core.model.LogException;
-import com.soybeany.util.cache.IDataHolder;
-import com.soybeany.util.cache.StdMemDataHolder;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
@@ -41,10 +38,8 @@ public class LogQueryService {
             config
     );
 
-    private final IDataHolder<QueryResult> resultHolder = new StdMemDataHolder<>(config.maxResultRetain);
     private final QueryService queryService = LogCollector
             .query(config)
-            .resultHolder(resultHolder)
             .build(fileProvider);
 
     public <T> T query(Map<String, String[]> param, BaseLogExporter<T> exporter) {
@@ -60,7 +55,7 @@ public class LogQueryService {
     }
 
     public void stop() throws IOException {
-        resultHolder.close();
+        queryService.close();
     }
 
     // ***********************内部方法****************************

@@ -14,7 +14,7 @@ import java.util.Map;
  */
 public class QueryResult {
 
-    public final String id = UidUtils.getNew();
+    public final String id;
     public final QueryContext context;
     public final Map<File, QueryIndexes> indexesMap;
 
@@ -37,8 +37,13 @@ public class QueryResult {
     public final List<String> msgList = new LinkedList<>();
 
     public QueryResult(QueryContext context, Map<File, QueryIndexes> indexesMap) {
+        this(context, indexesMap, UidUtils.getNew());
+    }
+
+    public QueryResult(QueryContext context, Map<File, QueryIndexes> indexesMap, String id) {
         this.context = context;
         this.indexesMap = indexesMap;
+        this.id = id;
     }
 
     // ********************公开方法********************

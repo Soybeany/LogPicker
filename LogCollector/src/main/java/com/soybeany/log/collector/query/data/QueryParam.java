@@ -98,6 +98,12 @@ public class QueryParam {
         return syncScan;
     }
 
+    public Map<String, String[]> copyRequestParams() {
+        Map<String, String[]> copy = new LinkedHashMap<>();
+        requestParams.forEach((key, values) -> copy.put(key, values.clone()));
+        return copy;
+    }
+
     public String getRequestParamsText() {
         StringJoiner joiner = new StringJoiner(", ", "{", "}");
         new TreeMap<>(requestParams).forEach((key, values) -> joiner.add(key + "=" + String.join(",", values)));

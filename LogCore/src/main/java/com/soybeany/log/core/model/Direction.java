@@ -97,7 +97,7 @@ public class Direction {
     public Direction defaultResults() {
         return addResults(TITLE_RESULTS_INFO, new LinkedHashMap<String, String>() {{
             put("msg", "框架内部处理过程中产生的一些信息，包含“使用的tag类型”、“文件索引范围”、“索引时间范围与滞后文件末尾的字节数”、“磁盘索引加载/同步补扫情况”、“总耗时”、“查询耗时”、“结果数”等");
-            put("endReason", "查询结束的原因，包含“已完成搜索”、“已找到指定数目的结果”、“结果缓存未开启，不支持分页续查”等");
+            put("endReason", "查询结束的原因，包含“已完成搜索”、“已找到指定数目的结果”等");
             put("curResultId", "当前的分页id，在请求参数中指定可找回该次搜索结果");
             put("lastResultId", "上一分页id，在请求参数中指定可找回上一分页的搜索结果");
             put("nextResultId", "下一分页id，在请求参数中指定可开始下一分页的搜索");

@@ -6,9 +6,11 @@ import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.query.exporter.DirectReadLogExporter;
 import com.soybeany.log.collector.query.exporter.LogExporter;
 import com.soybeany.log.collector.query.data.FileParam;
+import com.soybeany.log.collector.query.data.FileStoredLogPacks;
 import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.provider.DayBasedRollingFileProvider;
 import com.soybeany.log.collector.query.provider.FileProvider;
+import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.ResultInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -22,9 +24,17 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -191,6 +201,19 @@ class QueryServicePendingIndexTest {
         assertTrue(first[0].indexesMap.isEmpty(), "第一页结束后应释放查询索引");
         assertTrue(first[0].context.indexesMap.isEmpty(), "第一页结束后应释放日志索引");
 
+        Map<String, String[]> replayParam = new HashMap<>();
+        replayParam.put("resultId", new String[]{first[0].id});
+        QueryResult[] replay = new QueryResult[1];
+        String replayContent = service.simpleQueryWithMultiValueParam(replayParam, result -> {
+            replay[0] = result;
+            return new DirectReadLogExporter().export(result);
+        });
+        assertNotSame(first[0], replay[0], "重复导出也应从磁盘重建请求对象");
+        assertTrue(replay[0].logPacks instanceof FileStoredLogPacks, "已完成页面应流式读取磁盘结果");
+        assertTrue(replay[0].indexesMap.isEmpty(), "重复导出不需要加载索引");
+        assertTrue(replayContent.contains("first"), "重复导出应返回同一页内容:" + replayContent);
+        assertEquals(nextId, replay[0].nextId, "重复导出不应生成新的续查ID");
+
         Map<String, String[]> nextParam = new HashMap<>();
         nextParam.put("resultId", new String[]{nextId});
         QueryResult[] second = new QueryResult[1];
@@ -204,6 +227,188 @@ class QueryServicePendingIndexTest {
         assertTrue(content.contains("second"), "释放索引后续页仍应正确读取:" + content);
         assertTrue(second[0].indexesMap.isEmpty(), "第二页结束后应再次释放查询索引");
         assertTrue(second[0].context.indexesMap.isEmpty(), "第二页结束后应再次释放日志索引");
+    }
+
+    @Test
+    void testFiltersRestoredForDiskContinuation() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+                "2026-11-11 16:00:02 INFO t1 u1 {c}-first allowed",
+                "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-border_end-",
+                "2026-11-11 16:00:04 INFO t1 u2 {c}-TAG-border_start-",
+                "2026-11-11 16:00:05 INFO t1 u2 {c}-second rejected",
+                "2026-11-11 16:00:06 INFO t1 u2 {c}-TAG-border_end-",
+                "2026-11-11 16:00:07 INFO t1 u3 {c}-TAG-border_start-",
+                "2026-11-11 16:00:08 INFO t1 u3 {c}-third allowed",
+                "2026-11-11 16:00:09 INFO t1 u3 {c}-TAG-border_end-",
+        });
+        service = newService(Arrays.asList(good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"1"});
+        param.put("syncScan", new String[]{"true"});
+        param.put("filter-containsKey", new String[]{"allowed"});
+        QueryResult[] first = new QueryResult[1];
+
+        String nextId = service.simpleQueryWithMultiValueParam(param, result -> {
+            first[0] = result;
+            return result.nextId;
+        });
+        assertNotNull(nextId);
+        assertFalse(first[0].context.filters.isEmpty(), "首页应使用请求过滤器");
+
+        Map<String, String[]> nextParam = new HashMap<>();
+        nextParam.put("resultId", new String[]{nextId});
+        QueryResult[] second = new QueryResult[1];
+        String content = service.simpleQueryWithMultiValueParam(nextParam, result -> {
+            second[0] = result;
+            return new DirectReadLogExporter().export(result);
+        });
+
+        assertNotSame(first[0].context, second[0].context, "续页上下文应从磁盘重建");
+        assertFalse(second[0].context.filters.isEmpty(), "续页应重建过滤器");
+        assertEquals(first[0].context.queryParam.getFromTime(), second[0].context.queryParam.getFromTime());
+        assertEquals(first[0].context.queryParam.getToTime(), second[0].context.queryParam.getToTime());
+        assertTrue(content.contains("third allowed"), "续页应返回下一条匹配记录:" + content);
+        assertFalse(content.contains("second rejected"), "续页不应跳过持久化请求中的过滤条件:" + content);
+    }
+
+    @Test
+    void testDefaultCountLimitPreservedForDiskContinuation() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-first",
+                "2026-11-11 16:00:02 INFO t1 u2 {c}-second",
+                "2026-11-11 16:00:03 INFO t1 u3 {c}-third",
+        });
+        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
+                .withLogCharset("UTF-8")
+                .withDefaultMaxResultCount(1);
+        service = newService(Arrays.asList(good), config);
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("syncScan", new String[]{"true"});
+        String nextId = service.simpleQueryWithMultiValueParam(param, result -> result.nextId);
+        assertNotNull(nextId);
+
+        config.defaultMaxResultCount = 2;
+        Map<String, String[]> nextParam = new HashMap<>();
+        nextParam.put("resultId", new String[]{nextId});
+        QueryResult[] second = new QueryResult[1];
+        String content = service.simpleQueryWithMultiValueParam(nextParam, result -> {
+            second[0] = result;
+            return new DirectReadLogExporter().export(result);
+        });
+
+        assertEquals(1, second[0].context.queryParam.getCountLimit(), "续页应使用首页生效时的默认结果上限");
+        assertEquals(1, second[0].logPacks.size(), "配置变化不应改变续页每页条数");
+        assertTrue(content.contains("second"), "续页应返回下一条记录:" + content);
+    }
+
+    @Test
+    void testConcurrentContinuationRequestsShareOneDiskPage() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+                "2026-11-11 16:00:02 INFO t1 u1 {c}-first",
+                "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-border_end-",
+                "2026-11-11 16:00:04 INFO t1 u2 {c}-TAG-border_start-",
+                "2026-11-11 16:00:05 INFO t1 u2 {c}-second",
+                "2026-11-11 16:00:06 INFO t1 u2 {c}-TAG-border_end-",
+                "2026-11-11 16:00:07 INFO t1 u3 {c}-TAG-border_start-",
+                "2026-11-11 16:00:08 INFO t1 u3 {c}-third",
+                "2026-11-11 16:00:09 INFO t1 u3 {c}-TAG-border_end-",
+        });
+        service = newService(Arrays.asList(good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"1"});
+        param.put("syncScan", new String[]{"true"});
+        String secondId = service.simpleQueryWithMultiValueParam(param, result -> result.nextId);
+        assertNotNull(secondId);
+
+        Map<String, String[]> nextParam = new HashMap<>();
+        nextParam.put("resultId", new String[]{secondId});
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<String> first = executor.submit(() -> {
+                ready.countDown();
+                start.await();
+                return service.simpleQueryWithMultiValueParam(nextParam, result -> result.nextId);
+            });
+            Future<String> second = executor.submit(() -> {
+                ready.countDown();
+                start.await();
+                return service.simpleQueryWithMultiValueParam(nextParam, result -> result.nextId);
+            });
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            assertEquals(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS),
+                    "同一续查ID并发请求应复用同一个已完成页面");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testIndexesReleasedWhenExporterFails() throws Exception {
+        File good = newLogFile("good.log");
+        service = newService(Arrays.asList(good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("syncScan", new String[]{"true"});
+        QueryResult[] result = new QueryResult[1];
+
+        assertThrows(IllegalStateException.class, () -> service.simpleQueryWithMultiValueParam(param, queryResult -> {
+            result[0] = queryResult;
+            throw new IllegalStateException("export failed");
+        }));
+
+        assertTrue(result[0].indexesMap.isEmpty(), "导出异常后也应释放查询索引");
+        assertTrue(result[0].context.indexesMap.isEmpty(), "导出异常后也应释放日志索引");
+    }
+
+    @Test
+    void testMissingResultIdRejected() {
+        service = newService(Arrays.asList());
+        Map<String, String[]> param = new HashMap<>();
+        param.put("resultId", new String[]{"0123456789abcdef0123456789abcdef"});
+        LogException error = assertThrows(LogException.class,
+                () -> service.simpleQueryWithMultiValueParam(param, new DirectReadLogExporter()));
+        assertTrue(error.getMessage().contains("不存在或已过期"));
+    }
+
+    @Test
+    void testExpiredResultIdRejectedBeforeSweep() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+                "2026-11-11 16:00:02 INFO t1 u1 {c}-first",
+                "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-border_end-",
+                "2026-11-11 16:00:04 INFO t1 u2 {c}-TAG-border_start-",
+                "2026-11-11 16:00:05 INFO t1 u2 {c}-second",
+                "2026-11-11 16:00:06 INFO t1 u2 {c}-TAG-border_end-",
+        });
+        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
+                .withLogCharset("UTF-8")
+                .withResultRetainSec(0);
+        service = newService(Arrays.asList(good), config);
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"1"});
+        param.put("syncScan", new String[]{"true"});
+        String nextId = service.simpleQueryWithMultiValueParam(param, result -> result.nextId);
+        assertNotNull(nextId);
+
+        Map<String, String[]> nextParam = new HashMap<>();
+        nextParam.put("resultId", new String[]{nextId});
+        LogException error = assertThrows(LogException.class,
+                () -> service.simpleQueryWithMultiValueParam(nextParam, new DirectReadLogExporter()));
+        assertTrue(error.getMessage().contains("不存在或已过期"), "过期结果应在清扫前即失效");
     }
 
     @Test
@@ -246,6 +451,10 @@ class QueryServicePendingIndexTest {
     private QueryService newService(Iterable<File> files) {
         LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
                 .withLogCharset("UTF-8");
+        return newService(files, config);
+    }
+
+    private QueryService newService(Iterable<File> files, LogCollectConfig config) {
         FileProvider provider = param -> {
             LinkedHashSet<File> set = new LinkedHashSet<>();
             files.forEach(set::add);

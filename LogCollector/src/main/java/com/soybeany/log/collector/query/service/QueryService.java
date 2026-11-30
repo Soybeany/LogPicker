@@ -16,7 +16,6 @@ import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogPack;
-import com.soybeany.util.cache.IDataHolder;
 import com.soybeany.util.file.BdFileUtils;
 
 import java.io.Closeable;
@@ -26,6 +25,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.locks.Lock;
 
 /**
  * @author Soybeany
@@ -39,11 +39,10 @@ public class QueryService implements Closeable {
     private final QueryResultService queryResultService;
     private final RangeService rangeService;
 
-    public QueryService(LogCollectConfig logCollectConfig, FileProvider fileProvider, List<ModuleFactory> moduleFactories,
-                        IDataHolder<QueryResult> resultHolder) {
+    public QueryService(LogCollectConfig logCollectConfig, FileProvider fileProvider, List<ModuleFactory> moduleFactories) {
         this.logCollectConfig = logCollectConfig;
         this.rangeService = new RangeService(logCollectConfig);
-        this.queryResultService = new QueryResultService(logCollectConfig, fileProvider, moduleFactories, rangeService, resultHolder);
+        this.queryResultService = new QueryResultService(logCollectConfig, fileProvider, moduleFactories, rangeService);
     }
 
     @Override
@@ -56,28 +55,40 @@ public class QueryService implements Closeable {
     }
 
     public <T> T simpleQueryWithMultiValueParam(Map<String, String[]> param, LogExporter<T> logExporter) {
-        QueryResult result = queryResultService.getResult(param);
+        Lock resultLock = queryResultService.getResultLock(QueryParam.getResultId(param));
+        if (null != resultLock) {
+            resultLock.lock();
+        }
         try {
-            result.lock();
+            QueryResult result = queryResultService.getResult(param);
             try {
-                if (null == result.logPacks) {
-                    try {
-                        READ_BYTES_LOCAL.set(0L);
-                        result.startTimeRecord();
-                        result.logPacks = queryLogPacks(result);
-                    } finally {
-                        result.stopTimeRecord();
-                        READ_BYTES_LOCAL.remove();
+                result.lock();
+                try {
+                    if (null == result.logPacks) {
+                        List<LogPack> formalLogPacks;
+                        try {
+                            READ_BYTES_LOCAL.set(0L);
+                            result.startTimeRecord();
+                            formalLogPacks = queryLogPacks(result);
+                        } finally {
+                            result.stopTimeRecord();
+                            READ_BYTES_LOCAL.remove();
+                        }
+                        queryResultService.savePage(result, formalLogPacks);
                     }
+                } catch (Exception e) {
+                    throw new LogException(e);
+                } finally {
+                    result.unlock();
                 }
-            } catch (Exception e) {
-                throw new LogException(e);
+                return logExporter.export(result);
             } finally {
-                result.unlock();
+                queryResultService.releaseIndexes(result);
             }
-            return logExporter.export(result);
         } finally {
-            queryResultService.releaseIndexes(result);
+            if (null != resultLock) {
+                resultLock.unlock();
+            }
         }
     }
 
@@ -139,10 +150,6 @@ public class QueryService implements Closeable {
 
     private List<LogPack> queryLogPacks(QueryResult result) throws IOException {
         result.context.diagnostics.resetPageStats();
-        // 续查时从临时文件恢复上一页的跨页残留状态(仅当本页尚未计算过)
-        if (null == result.logPacks) {
-            queryResultService.loadCarryOverState(result);
-        }
         queryResultService.restoreIndexes(result);
         List<LogPack> formalLogPacks = new LinkedList<>();
         boolean needMore;
@@ -191,13 +198,11 @@ public class QueryService implements Closeable {
         int unusedResults = result.context.unusedFilteredResults.size();
         int tempPacks = result.context.uidTempMap.size();
         boolean hasNext = null != result.nextId;
-        // 页面结果与跨页残留状态写入临时文件，避免在内存驻留；导出时按需流式读取
-        queryResultService.spillPageToFiles(result, formalLogPacks);
         result.context.diagnostics.recordPageStage("结果整理", System.nanoTime() - startNanos);
         result.context.diagnostics.appendPageMessages(result.msgList, formalLogPacks.size(),
                 result.context.queryParam.getCountLimit(), hasNext, remainingUids, remainingRangeFiles,
-                remainingRanges, unusedResults, tempPacks, queryResultService.isPagingSupported());
-        return result.logPacks;
+                remainingRanges, unusedResults, tempPacks);
+        return formalLogPacks;
     }
 
     private void popResultsFromUidMap(QueryResult result, List<LogPack> formalLogPacks) {
@@ -401,15 +406,9 @@ public class QueryService implements Closeable {
                 && result.context.uidTempMap.isEmpty()) {
             return;
         }
-        // 结果缓存关闭时无法续查，不再生成nextId，明确告知结果被截断
-        if (!queryResultService.isPagingSupported()) {
-            result.endReason = "结果缓存未开启(maxResultRetain≤0)，不支持分页续查，本次仅返回部分结果";
-            return;
-        }
         // 创建并绑定下一分页
         QueryResult nextResult = new QueryResult(result.context, result.indexesMap);
         result.nextId = nextResult.id;
         nextResult.lastId = result.id;
-        queryResultService.registerResult(nextResult);
     }
 }

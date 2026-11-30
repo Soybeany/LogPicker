@@ -1,5 +1,6 @@
 package com.soybeany.log.collector.query.data;
 
+import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogLine;
 import com.soybeany.log.core.model.LogPack;
 import org.junit.jupiter.api.AfterEach;
@@ -95,19 +96,30 @@ class QueryResultTempFileTest {
         uidTempMap.put("u-temp", incomplete);
 
         File stateFile = store.getFile("next.state");
-        QueryResultFiles.writeState(stateFile, unused, uidTempMap);
+        QueryResultState state = new QueryResultState();
+        state.id = "next";
+        state.unusedFilteredResults = unused;
+        state.uidTempMap = uidTempMap;
+        QueryResultFiles.writeState(stateFile, state);
 
-        List<LogPack> restoredUnused = new LinkedList<>();
-        Map<String, LogPack> restoredTemp = new HashMap<>();
-        QueryResultFiles.readState(stateFile, restoredUnused, restoredTemp);
+        QueryResultState restored = QueryResultFiles.readState(stateFile);
 
-        assertEquals(2, restoredUnused.size());
-        assertEquals("u0", restoredUnused.get(0).uid);
-        assertEquals(1, restoredTemp.size());
-        assertEquals("u-temp", restoredTemp.get("u-temp").uid);
-        // 复用容器二次读取(幂等填充)
-        QueryResultFiles.readState(stateFile, restoredUnused, restoredTemp);
-        assertEquals(2, restoredUnused.size());
+        assertEquals("next", restored.id);
+        assertEquals(2, restored.unusedFilteredResults.size());
+        assertEquals("u0", restored.unusedFilteredResults.get(0).uid);
+        assertEquals(1, restored.uidTempMap.size());
+        assertEquals("u-temp", restored.uidTempMap.get("u-temp").uid);
+        // 复用文件二次读取(内容保持完整)
+        QueryResultState restoredAgain = QueryResultFiles.readState(stateFile);
+        assertEquals(2, restoredAgain.unusedFilteredResults.size());
+    }
+
+    @Test
+    void testCorruptStateReadFailsClearly() throws IOException {
+        File stateFile = store.getFile("broken.state");
+        Files.write(stateFile.toPath(), new byte[]{1, 2, 3});
+        LogException error = assertThrows(LogException.class, () -> QueryResultFiles.readState(stateFile));
+        assertTrue(error.getMessage().contains("跨页状态临时文件读取异常"));
     }
 
     @Test

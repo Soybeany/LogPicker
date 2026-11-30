@@ -1,11 +1,14 @@
 package com.soybeany.log.collector.query.data;
 
+import java.io.Serializable;
 import java.util.*;
 
 /**
  * 查询诊断信息：查询级统计跨分页保留，页面级统计每页重置
  */
-public class QueryDiagnostics {
+public class QueryDiagnostics implements Serializable {
+
+    private static final long serialVersionUID = 1L;
 
     private static final String[] QUERY_STAGE_NAMES = {"文件发现", "索引准备", "同步补扫"};
     private static final String[] PAGE_STAGE_NAMES = {"日志读取", "过滤", "结果整理"};
@@ -99,14 +102,14 @@ public class QueryDiagnostics {
 
     public void appendPageMessages(List<String> messages, int pageSize, int countLimit, boolean hasNext,
                                    int remainingUids, int remainingRangeFiles, int remainingRanges,
-                                   int unusedResults, int tempPacks, boolean pagingSupported) {
+                                   int unusedResults, int tempPacks) {
         messages.add("阶段耗时:{" + formatStages(QUERY_STAGE_NAMES, queryStages)
                 + ", " + formatStages(PAGE_STAGE_NAMES, pageStages) + "}");
         messages.add("读取统计:{加载日志包=" + loadedLogPacks
                 + ", 过滤检查=" + filterChecks
                 + ", 过滤掉=" + filteredLogPacks + "}");
         messages.add("截断详情:{" + truncationReason(pageSize, countLimit, hasNext,
-                remainingUids, remainingRangeFiles, remainingRanges, unusedResults, tempPacks, pagingSupported)
+                remainingUids, remainingRangeFiles, remainingRanges, unusedResults, tempPacks)
                 + ", 本页结果=" + pageSize
                 + ", 结果上限=" + countLimit
                 + ", 有下一页=" + hasNext
@@ -128,12 +131,9 @@ public class QueryDiagnostics {
 
     private static String truncationReason(int pageSize, int countLimit, boolean hasNext,
                                            int remainingUids, int remainingRangeFiles, int remainingRanges,
-                                           int unusedResults, int tempPacks, boolean pagingSupported) {
+                                           int unusedResults, int tempPacks) {
         boolean hasRemaining = remainingUids > 0 || remainingRangeFiles > 0 || remainingRanges > 0
                 || unusedResults > 0 || tempPacks > 0;
-        if (hasRemaining && !pagingSupported) {
-            return "原因=结果缓存未开启，无法续查";
-        }
         boolean limitReached = pageSize >= countLimit;
         if (limitReached && hasRemaining) {
             return "原因=已达结果上限且仍有候选数据";

@@ -64,10 +64,6 @@ public class LogCollectConfig implements Cloneable {
      */
     public int defaultMaxResultCount = 30;
     /**
-     * 在内存中最多持有的结果数（当值不为正数时不保留）
-     */
-    public int maxResultRetain = 10;
-    /**
      * 查询结果保留的时间
      */
     public int resultRetainSec = 300;
@@ -152,12 +148,6 @@ public class LogCollectConfig implements Cloneable {
 
     public LogCollectConfig withDefaultMaxResultCount(int defaultMaxResultCount) {
         this.defaultMaxResultCount = defaultMaxResultCount;
-        configMd5Cache = null;
-        return this;
-    }
-
-    public LogCollectConfig withMaxResultRetain(int count) {
-        this.maxResultRetain = count;
         configMd5Cache = null;
         return this;
     }

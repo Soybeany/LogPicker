@@ -13,6 +13,7 @@ import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
 import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.data.QueryResultFiles;
+import com.soybeany.log.collector.query.data.QueryResultState;
 import com.soybeany.log.collector.query.data.QueryTempFileStore;
 import com.soybeany.log.collector.query.factory.ModuleFactory;
 import com.soybeany.log.collector.query.processor.LogFilter;
@@ -24,7 +25,6 @@ import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogPack;
 import com.soybeany.log.core.util.TimeUtils;
-import com.soybeany.util.cache.IDataHolder;
 
 import java.io.Closeable;
 import java.io.File;
@@ -34,11 +34,13 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.logging.Logger;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Logger;
 
 /**
  * @author Soybeany
@@ -56,14 +58,15 @@ public class QueryResultService implements Closeable {
      * 待补建队列上限，避免异常查询把大量历史文件压进后台刷新
      */
     private static final int MAX_PENDING_INDEX_FILES = 100;
+    private static final int RESULT_LOCK_COUNT = 64;
 
     private final LogCollectConfig logCollectConfig;
     private final FileProvider fileProvider;
     private final List<ModuleFactory> moduleFactories;
     private final RangeService rangeService;
+    private final ReentrantLock[] resultLocks = new ReentrantLock[RESULT_LOCK_COUNT];
     private final LogIndexService logIndexService;
     private final ScanService scanService;
-    private final IDataHolder<QueryResult> resultHolder;
     /**
      * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
      */
@@ -83,15 +86,16 @@ public class QueryResultService implements Closeable {
     private final AtomicLong lastSweepAt = new AtomicLong();
 
     public QueryResultService(LogCollectConfig logCollectConfig, FileProvider fileProvider,
-                              List<ModuleFactory> moduleFactories, RangeService rangeService,
-                              IDataHolder<QueryResult> resultHolder) {
+                              List<ModuleFactory> moduleFactories, RangeService rangeService) {
         this.logCollectConfig = logCollectConfig;
         this.fileProvider = fileProvider;
         this.moduleFactories = moduleFactories;
         this.rangeService = rangeService;
         this.logIndexService = new LogIndexService(logCollectConfig, rangeService);
         this.scanService = new ScanService(logCollectConfig);
-        this.resultHolder = resultHolder;
+        for (int i = 0; i < resultLocks.length; i++) {
+            resultLocks[i] = new ReentrantLock();
+        }
         this.tempFileStore = new QueryTempFileStore((logCollectConfig.resultRetainSec + 60L) * 1000L);
     }
 
@@ -103,22 +107,14 @@ public class QueryResultService implements Closeable {
         // 先停清扫线程，避免其与目录删除并发执行
         sweepExecutor.shutdownNow();
         tempFileStore.close();
-        if (null != resultHolder) {
-            resultHolder.close();
-        }
     }
 
-    public synchronized void registerResult(QueryResult result) {
-        if (null != resultHolder) {
-            resultHolder.put(result.id, result, logCollectConfig.resultRetainSec);
+    public Lock getResultLock(String resultId) {
+        if (null == resultId) {
+            return null;
         }
-    }
-
-    /**
-     * 分页续查依赖结果缓存，缓存关闭(maxResultRetain≤0)时不可用
-     */
-    public boolean isPagingSupported() {
-        return null != resultHolder;
+        int index = (resultId.hashCode() & Integer.MAX_VALUE) % resultLocks.length;
+        return resultLocks[index];
     }
 
     public QueryResult getResult(Map<String, String[]> param) {
@@ -255,32 +251,75 @@ public class QueryResultService implements Closeable {
         if (null == resultId) {
             return null;
         }
-        // 若指定了resultId，则尝试获取指定的result
-        return Optional.ofNullable(resultHolder)
-                .map(holder -> holder.get(resultId))
-                .orElseThrow(() -> new LogException("指定的resultId不存在或已过期"));
+        if (!resultId.matches("[0-9a-f]{32}")) {
+            throw new LogException("指定的resultId不存在或已过期");
+        }
+        File pageFile = tempFileStore.getFile(resultId + ".page");
+        if (pageFile.isFile()) {
+            if (isResultExpired(pageFile)) {
+                throw new LogException("指定的resultId不存在或已过期");
+            }
+            return restoreResult(QueryResultFiles.readPage(pageFile), true);
+        }
+        File stateFile = tempFileStore.getFile(resultId + ".state");
+        if (stateFile.isFile()) {
+            if (isResultExpired(stateFile)) {
+                throw new LogException("指定的resultId不存在或已过期");
+            }
+            return restoreResult(QueryResultFiles.readState(stateFile), false);
+        }
+        throw new LogException("指定的resultId不存在或已过期");
+    }
+
+    private boolean isResultExpired(File file) {
+        long retainMs = logCollectConfig.resultRetainSec * 1000L;
+        return System.currentTimeMillis() - file.lastModified() >= retainMs;
+    }
+
+    private QueryResult restoreResult(QueryResultState state, boolean pageCompleted) {
+        Map<String, String[]> resolvedParams = new LinkedHashMap<>();
+        state.requestParams.forEach((key, values) -> resolvedParams.put(key, values.clone()));
+        resolvedParams.put("fromTime", new String[]{state.fromTime.format(INDEX_TIME_FORMATTER)});
+        resolvedParams.put("toTime", new String[]{state.toTime.format(INDEX_TIME_FORMATTER)});
+        resolvedParams.put("countLimit", new String[]{String.valueOf(state.countLimit)});
+        QueryParam queryParam = new QueryParam(logCollectConfig, resolvedParams);
+        QueryContext context = new QueryContext(queryParam, state.diagnostics);
+        context.unfilteredUidSet.addAll(state.unfilteredUidSet);
+        context.queryRanges.putAll(state.queryRanges);
+        context.unusedFilteredResults.addAll(state.unusedFilteredResults);
+        context.returnedUidSet.addAll(state.returnedUidSet);
+        context.uidTempMap.putAll(state.uidTempMap);
+        context.msgList.addAll(state.queryMessages);
+        int messageCount = context.msgList.size();
+        setupPreprocessors(context);
+        context.msgList.subList(messageCount, context.msgList.size()).clear();
+        QueryResult result = new QueryResult(context, new LinkedHashMap<>(), state.id);
+        result.lastId = state.lastId;
+        result.nextId = state.nextId;
+        result.endReason = state.endReason;
+        result.createTime = state.createTime;
+        result.finishTime = state.finishTime;
+        result.msgList.addAll(state.pageMessages);
+        if (pageCompleted) {
+            File packsFile = tempFileStore.getFile(result.id + ".packs");
+            if (!packsFile.isFile()) {
+                throw new LogException("查询结果文件不存在或已过期，请重新查询");
+            }
+            QueryResultFiles.touch(packsFile);
+            result.logPacks = new FileStoredLogPacks(packsFile, state.pageSize);
+        }
+        return result;
     }
 
     private QueryResult getNewResult(Map<String, String[]> param) {
-        // 异步清扫已被holder过期/逐出的结果临时文件与孤儿实例目录，不拖慢本次请求
+        // 异步清扫过期结果临时文件与孤儿实例目录，不拖慢本次请求
         submitSweepQuietly();
         QueryParam queryParam = new QueryParam(logCollectConfig, param);
         QueryContext context = new QueryContext(queryParam);
         QueryDiagnostics diagnostics = context.diagnostics;
         context.msgList.add("请求参数:" + queryParam.getRequestParamsText());
         context.msgList.add("生效参数:" + queryParam.getEffectiveParamsText());
-        List<Preprocessor> preprocessors = new LinkedList<>();
-        moduleFactories.forEach(factory -> factory.onSetupPreprocessors(context, preprocessors));
-        List<RangeLimiter> limiters = new LinkedList<>();
-        for (Preprocessor processor : preprocessors) {
-            if (processor instanceof RangeLimiter) {
-                limiters.add((RangeLimiter) processor);
-            } else if (processor instanceof LogFilter) {
-                context.filters.add((LogFilter) processor);
-            } else {
-                throw new LogException("使用了未知的Preprocessor");
-            }
-        }
+        List<RangeLimiter> limiters = setupPreprocessors(context);
         long startNanos = System.nanoTime();
         Set<File> logFiles = fileProvider.onGetFiles(queryParam.getFileParam());
         diagnostics.recordQueryStage("文件发现", System.nanoTime() - startNanos);
@@ -313,8 +352,23 @@ public class QueryResultService implements Closeable {
         diagnostics.setRangeFiles(context.queryRanges.size());
         diagnostics.appendQueryMessages(context.msgList);
         QueryResult result = new QueryResult(context, indexesMap);
-        registerResult(result);
         return result;
+    }
+
+    private List<RangeLimiter> setupPreprocessors(QueryContext context) {
+        List<Preprocessor> preprocessors = new LinkedList<>();
+        moduleFactories.forEach(factory -> factory.onSetupPreprocessors(context, preprocessors));
+        List<RangeLimiter> limiters = new LinkedList<>();
+        for (Preprocessor processor : preprocessors) {
+            if (processor instanceof RangeLimiter) {
+                limiters.add((RangeLimiter) processor);
+            } else if (processor instanceof LogFilter) {
+                context.filters.add((LogFilter) processor);
+            } else {
+                throw new LogException("使用了未知的Preprocessor");
+            }
+        }
+        return limiters;
     }
 
     private QueryIndexes initContextWithFile(QueryParam queryParam, QueryContext context, List<RangeLimiter> limiters, File logFile) {
@@ -403,41 +457,60 @@ public class QueryResultService implements Closeable {
         result.context.indexesMap.clear();
     }
 
-    /**
-     * 续查开始时调用：从临时文件恢复上一页的跨页残留状态(先清空再填充，保证失败重试的幂等)。<br/>
-     * 状态文件保留到本页成功完成后再删除，中途失败时重试仍可恢复
-     */
-    public void loadCarryOverState(QueryResult result) {
-        File stateFile = tempFileStore.getFile(result.id + ".state");
-        if (!stateFile.isFile()) {
-            return;
-        }
-        QueryResultFiles.readState(stateFile, result.context.unusedFilteredResults, result.context.uidTempMap);
-    }
-
-    /**
-     * 页面计算完成时调用：<br/>
-     * 1.存在下一页时先把跨页残留状态写入下一页的状态文件(原子替换，失败则内存状态保留供重试)<br/>
-     * 2.页面结果写入临时文件并以FileStoredLogPacks承载，内存不再驻留<br/>
-     * 3.全部落盘成功后清空内存残留状态并删除本页状态文件
-     */
-    public void spillPageToFiles(QueryResult result, List<LogPack> formalLogPacks) {
+    public void savePage(QueryResult result, List<LogPack> formalLogPacks) {
         if (null != result.nextId) {
-            File stateFile = tempFileStore.getFile(result.nextId + ".state");
-            QueryResultFiles.writeState(stateFile, result.context.unusedFilteredResults, result.context.uidTempMap);
+            QueryResultState nextState = snapshot(result);
+            nextState.id = result.nextId;
+            nextState.lastId = result.id;
+            nextState.nextId = null;
+            nextState.endReason = "已完成搜索";
+            nextState.createTime = 0;
+            nextState.finishTime = 0;
+            nextState.pageMessages.clear();
+            nextState.pageSize = null;
+            QueryResultFiles.writeState(tempFileStore.getFile(nextState.id + ".state"), nextState);
         }
         File packsFile = tempFileStore.getFile(result.id + ".packs");
         QueryResultFiles.writePacks(packsFile, formalLogPacks);
+        QueryResultState pageState = snapshot(result);
+        pageState.pageSize = formalLogPacks.size();
+        pageState.unfilteredUidSet.clear();
+        pageState.queryRanges.clear();
+        pageState.unusedFilteredResults.clear();
+        pageState.returnedUidSet.clear();
+        pageState.uidTempMap.clear();
+        QueryResultFiles.writePage(tempFileStore.getFile(result.id + ".page"), pageState);
         result.logPacks = new FileStoredLogPacks(packsFile, formalLogPacks.size());
-        if (null != result.nextId) {
-            result.context.unusedFilteredResults.clear();
-            result.context.uidTempMap.clear();
-            try {
-                Files.deleteIfExists(tempFileStore.getFile(result.id + ".state").toPath());
-            } catch (IOException e) {
-                throw new LogException("跨页状态临时文件清理异常:" + e.getMessage());
-            }
+        result.context.unusedFilteredResults.clear();
+        result.context.uidTempMap.clear();
+        try {
+            Files.deleteIfExists(tempFileStore.getFile(result.id + ".state").toPath());
+        } catch (IOException ignored) {
+            // 已完成页面优先于残留状态，删除失败不影响重试
         }
+    }
+
+    private QueryResultState snapshot(QueryResult result) {
+        QueryResultState state = new QueryResultState();
+        state.id = result.id;
+        state.lastId = result.lastId;
+        state.nextId = result.nextId;
+        state.endReason = result.endReason;
+        state.createTime = result.createTime;
+        state.finishTime = result.finishTime;
+        state.requestParams = result.context.queryParam.copyRequestParams();
+        state.fromTime = result.context.queryParam.getFromTime();
+        state.toTime = result.context.queryParam.getToTime();
+        state.countLimit = result.context.queryParam.getCountLimit();
+        state.diagnostics = result.context.diagnostics;
+        state.unfilteredUidSet = new LinkedHashSet<>(result.context.unfilteredUidSet);
+        state.queryRanges = new LinkedHashMap<>(result.context.queryRanges);
+        state.unusedFilteredResults = new LinkedList<>(result.context.unusedFilteredResults);
+        state.returnedUidSet = new HashSet<>(result.context.returnedUidSet);
+        state.uidTempMap = new HashMap<>(result.context.uidTempMap);
+        state.queryMessages = new LinkedList<>(result.context.msgList);
+        state.pageMessages = new LinkedList<>(result.msgList);
+        return state;
     }
 
     private FileRange getTimeRange(LogIndexes indexes, LocalDateTime fromTime, LocalDateTime toTime) {
