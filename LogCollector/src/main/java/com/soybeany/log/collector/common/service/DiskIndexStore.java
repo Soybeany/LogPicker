@@ -1131,16 +1131,17 @@ public class DiskIndexStore {
     }
 
     /**
-     * 删除指定代及以下的索引文件(不包含meta)
+     * 删除指定代的索引文件(不包含meta)，更早的崩溃残留交给sweepIndexDir按阈值清理
      */
-    private static void deleteStoreFiles(String base, int maxGen) {
-        for (int gen = 1; gen <= maxGen; gen++) {
-            deleteQuietly(timeFile(base, gen));
-            deleteQuietly(uidFile(base, gen));
-            deleteQuietly(uidOffFile(base, gen));
-            deleteQuietly(tagFile(base, gen));
-            deleteQuietly(tagOffFile(base, gen));
+    private static void deleteStoreFiles(String base, int gen) {
+        if (gen < 1) {
+            return;
         }
+        deleteQuietly(timeFile(base, gen));
+        deleteQuietly(uidFile(base, gen));
+        deleteQuietly(uidOffFile(base, gen));
+        deleteQuietly(tagFile(base, gen));
+        deleteQuietly(tagOffFile(base, gen));
     }
 
     // ********************孤儿清理********************

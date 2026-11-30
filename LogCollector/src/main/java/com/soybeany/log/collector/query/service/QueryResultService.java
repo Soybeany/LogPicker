@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Logger;
@@ -57,6 +58,8 @@ public class QueryResultService implements Closeable {
      */
     private final Set<File> pendingIndexFiles = ConcurrentHashMap.newKeySet();
     private final Set<File> knownIndexDirs = ConcurrentHashMap.newKeySet();
+    private final Map<File, AtomicInteger> activeIndexFileCounts = new ConcurrentHashMap<>();
+    private final Map<File, Long> indexFileRetainUntil = new ConcurrentHashMap<>();
     /**
      * 待补建队列上限，避免异常查询把大量历史文件压进后台刷新
      */
@@ -124,6 +127,16 @@ public class QueryResultService implements Closeable {
         }
     }
 
+    public AutoCloseable retainIndexFiles(Collection<File> logFiles) {
+        List<File> retained = new ArrayList<>(logFiles);
+        long until = System.currentTimeMillis() + getIndexRetainMs();
+        for (File logFile : retained) {
+            activeIndexFileCounts.computeIfAbsent(logFile, key -> new AtomicInteger()).incrementAndGet();
+            indexFileRetainUntil.merge(logFile, until, Math::max);
+        }
+        return new IndexFileRetainer(retained);
+    }
+
     public Lock getResultLock(String resultId) {
         if (null == resultId) {
             return null;
@@ -149,7 +162,14 @@ public class QueryResultService implements Closeable {
      * 每个文件独立处理，单个文件失败不影响本轮其余文件
      */
     public void refreshIndexes(FileParam param) {
-        List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+        Set<File> discovered;
+        try {
+            discovered = fileProvider.onGetFiles(param);
+        } catch (Exception e) {
+            LOG.warning("索引刷新文件发现失败:" + e.getMessage());
+            return;
+        }
+        List<File> logFiles = new ArrayList<>(discovered);
         // 合并后台补建队列；文件已消失的直接出队
         for (File pending : new ArrayList<>(pendingIndexFiles)) {
             if (!pending.isFile()) {
@@ -178,18 +198,25 @@ public class QueryResultService implements Closeable {
      */
     public void sweepFiles(FileParam param) {
         try {
-            // 清扫过期/孤儿查询结果临时文件
             tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
-            // 窗口内文件与待补建文件共同构成保留集合，窗口外索引下次清扫即过期
-            List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
+        } catch (Exception e) {
+            LOG.warning("查询结果临时文件清扫失败:" + e.getMessage());
+        }
+        List<File> logFiles = new ArrayList<>();
+        try {
+            logFiles.addAll(fileProvider.onGetFiles(param));
+        } catch (Exception e) {
+            LOG.warning("索引清扫文件发现失败，将按已发现目录继续清理:" + e.getMessage());
+        }
+        try {
             for (File pending : pendingIndexFiles) {
                 if (pending.isFile() && !logFiles.contains(pending)) {
                     logFiles.add(pending);
                 }
             }
             sweepIndexDirs(logFiles);
-        } catch (Exception ignored) {
-            // 清扫失败不影响扫描与查询主流程
+        } catch (Exception e) {
+            LOG.warning("磁盘索引清扫失败:" + e.getMessage());
         }
     }
 
@@ -227,7 +254,31 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 汇总本次刷新涉及的索引目录并执行孤儿清扫：<br/>
+     * 查询结果保留期与索引清扫共用1小时上限，既覆盖正常翻页，也避免长窗口查询被短窗口清扫直接打断
+     */
+    private long getIndexRetainMs() {
+        return Math.min(INDEX_SWEEP_STALE_MS, (logCollectConfig.resultRetainSec + 60L) * 1000L);
+    }
+
+    Set<File> collectRetainedIndexFiles(List<File> windowFiles) {
+        long now = System.currentTimeMillis();
+        Set<File> retained = new HashSet<>(windowFiles);
+        indexFileRetainUntil.entrySet().removeIf(entry -> {
+            boolean expired = entry.getValue() <= now;
+            boolean inactive = 0 >= activeIndexFileCounts.getOrDefault(entry.getKey(), new AtomicInteger()).get();
+            return expired && inactive;
+        });
+        retained.addAll(activeIndexFileCounts.keySet());
+        indexFileRetainUntil.forEach((file, until) -> {
+            if (until > now && (file.isFile() || activeIndexFileCounts.containsKey(file))) {
+                retained.add(file);
+            }
+        });
+        return retained;
+    }
+
+    /**
+     * 汇总本次刷新涉及的索引目录并执行清扫：<br/>
      * 配置了快照目录时全局共用一个目录，否则为各日志文件同级的logpicker-index
      */
     private void sweepIndexDirs(List<File> logFiles) {
@@ -237,7 +288,7 @@ public class QueryResultService implements Closeable {
                 dirs.add(new File(logCollectConfig.indexSnapshotDir));
             }
             dirs.addAll(knownIndexDirs);
-            Set<File> retainedFiles = new HashSet<>(logFiles);
+            Set<File> retainedFiles = collectRetainedIndexFiles(logFiles);
             for (File logFile : logFiles) {
                 dirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             }
@@ -357,7 +408,8 @@ public class QueryResultService implements Closeable {
         context.msgList.add("生效参数:" + queryParam.getEffectiveParamsText());
         List<RangeLimiter> limiters = setupPreprocessors(context);
         long startNanos = System.nanoTime();
-        Set<File> logFiles = fileProvider.onGetFiles(queryParam.getFileParam());
+        Set<File> logFiles = fileProvider.onGetFiles(queryParam.getFileParam().asQuery());
+        touchIndexRetention(logFiles);
         diagnostics.recordQueryStage("文件发现", System.nanoTime() - startNanos);
         diagnostics.setSelectedFiles(logFiles.size());
         Map<File, QueryIndexes> indexesMap = new LinkedHashMap<>();
@@ -481,7 +533,15 @@ public class QueryResultService implements Closeable {
         return indexes;
     }
 
+    private void touchIndexRetention(Collection<File> logFiles) {
+        long until = System.currentTimeMillis() + getIndexRetainMs();
+        for (File logFile : logFiles) {
+            indexFileRetainUntil.merge(logFile, until, Math::max);
+        }
+    }
+
     public void restoreIndexes(QueryResult result) {
+        touchIndexRetention(result.context.logFileRefs.keySet());
         for (File logFile : result.context.queryRanges.keySet()) {
             if (result.indexesMap.containsKey(logFile)) {
                 continue;
@@ -503,6 +563,28 @@ public class QueryResultService implements Closeable {
     public void releaseIndexes(QueryResult result) {
         result.indexesMap.clear();
         result.context.indexesMap.clear();
+    }
+
+    private final class IndexFileRetainer implements AutoCloseable {
+
+        private final List<File> files;
+        private boolean released;
+
+        private IndexFileRetainer(List<File> files) {
+            this.files = files;
+        }
+
+        @Override
+        public void close() {
+            if (released) {
+                return;
+            }
+            released = true;
+            for (File file : files) {
+                activeIndexFileCounts.computeIfPresent(file, (k, count) -> 0 == count.decrementAndGet() ? null : count);
+            }
+        }
+
     }
 
     public void savePage(QueryResult result, List<LogPack> formalLogPacks) {

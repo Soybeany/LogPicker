@@ -63,6 +63,7 @@ public class QueryService implements Closeable {
             QueryResult result = queryResultService.getResult(param);
             try {
                 result.lock();
+                AutoCloseable indexRetention = queryResultService.retainIndexFiles(result.context.logFileRefs.keySet());
                 try {
                     if (null == result.logPacks) {
                         List<LogPack> formalLogPacks;
@@ -79,6 +80,7 @@ public class QueryService implements Closeable {
                 } catch (Exception e) {
                     throw new LogException(e);
                 } finally {
+                    closeQuietly(indexRetention);
                     result.unlock();
                 }
                 return logExporter.export(result);
@@ -203,6 +205,14 @@ public class QueryService implements Closeable {
                 result.context.queryParam.getCountLimit(), hasNext, remainingUids, remainingRangeFiles,
                 remainingRanges, unusedResults, tempPacks);
         return formalLogPacks;
+    }
+
+    private void closeQuietly(AutoCloseable closeable) {
+        try {
+            closeable.close();
+        } catch (Exception ignored) {
+            // 释放查询租约失败不影响结果
+        }
     }
 
     private void popResultsFromUidMap(QueryResult result, List<LogPack> formalLogPacks) {

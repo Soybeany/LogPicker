@@ -71,7 +71,7 @@ public class DayBasedRollingFileProvider implements FileProvider {
         }
         addMultiDayFiles(logFiles, param);
         int size = logFiles.size();
-        if (size > maxFilesToQuery) {
+        if (param.isQuery() && size > maxFilesToQuery) {
             throw new LogException("一次查询最多允许" + maxFilesToQuery + "个文件，当前为" + size + "个");
         }
         return logFiles;

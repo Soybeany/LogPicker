@@ -209,6 +209,37 @@ class ZipLogFileCacheTest {
     }
 
     @Test
+    void testDeadInstanceCacheDirectoryIsSwept() throws Exception {
+        File tempDir = new File(dir, "shared-temp");
+        File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
+        try (ZipLogFileCache cache = new ZipLogFileCache(tempDir, 60_000L)) {
+            File baseDir = new File(tempDir, "logpicker-zip-cache");
+            File deadDir = new File(baseDir, "dead-instance");
+            File deadFile = new File(deadDir, "old.log");
+            assertTrue(deadDir.mkdirs());
+            assertTrue(deadFile.createNewFile());
+            long old = System.currentTimeMillis() - 2 * 3_600_000L;
+            assertTrue(deadFile.setLastModified(old));
+            assertTrue(deadDir.setLastModified(old));
+            File aliveDir = new File(baseDir, "alive-instance");
+            File aliveFile = new File(aliveDir, "old.log");
+            File aliveFresh = new File(aliveDir, "fresh.log");
+            assertTrue(aliveDir.mkdirs());
+            assertTrue(aliveFile.createNewFile());
+            assertTrue(aliveFile.setLastModified(old));
+            assertTrue(aliveDir.setLastModified(old));
+            assertTrue(aliveFresh.createNewFile());
+            cache.resolve(zip);
+
+            cache.sweepStale();
+
+            assertFalse(deadDir.exists(), "死亡实例的ZIP解压缓存目录应被其他实例回收");
+            assertTrue(aliveDir.exists(), "仍有新鲜文件的实例目录不应误删");
+            assertTrue(cache.getBaseDir().isDirectory());
+        }
+    }
+
+    @Test
     void testNonPositiveRetentionIsRejected() {
         assertThrows(LogException.class, () -> new ZipLogFileCache(dir, 0));
     }

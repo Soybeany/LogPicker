@@ -25,6 +25,7 @@ import java.util.zip.ZipFile;
 public class ZipLogFileCache implements Closeable {
 
     private static final long SWEEP_INTERVAL_MS = 60 * 60 * 1000L;
+    private static final long ORPHAN_STALE_GRACE_MS = 60 * 60 * 1000L;
     private static final int LOCK_COUNT = 64;
 
     private final long staleMs;
@@ -189,6 +190,11 @@ public class ZipLogFileCache implements Closeable {
 
     void sweepStale() {
         long now = System.currentTimeMillis();
+        sweepOwnFiles(now);
+        sweepOrphanDirs(now);
+    }
+
+    private void sweepOwnFiles(long now) {
         File[] files = instanceDir.listFiles();
         if (null != files) {
             for (File file : files) {
@@ -197,6 +203,31 @@ public class ZipLogFileCache implements Closeable {
                 }
             }
         }
+    }
+
+    private void sweepOrphanDirs(long now) {
+        File[] candidates = baseDir.listFiles(File::isDirectory);
+        if (null == candidates) {
+            return;
+        }
+        long deadline = now - Math.max(ORPHAN_STALE_GRACE_MS, staleMs + ORPHAN_STALE_GRACE_MS);
+        for (File candidate : candidates) {
+            if (!candidate.equals(instanceDir) && lastModifiedRecursively(candidate) < deadline) {
+                deleteQuietly(candidate);
+            }
+        }
+    }
+
+    private static long lastModifiedRecursively(File file) {
+        long lastModified = file.lastModified();
+        File[] children = file.listFiles();
+        if (null == children) {
+            return lastModified;
+        }
+        for (File child : children) {
+            lastModified = Math.max(lastModified, lastModifiedRecursively(child));
+        }
+        return lastModified;
     }
 
     private static String readMarker(File markerFile) {
@@ -231,6 +262,10 @@ public class ZipLogFileCache implements Closeable {
         } catch (Exception e) {
             throw new LogException(e);
         }
+    }
+
+    File getBaseDir() {
+        return baseDir;
     }
 
     private void ensureOpen() {

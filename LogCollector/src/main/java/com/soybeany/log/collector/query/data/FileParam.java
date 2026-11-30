@@ -22,6 +22,7 @@ public class FileParam {
 
     private LocalDateTime fromTime;
     private LocalDateTime toTime;
+    private boolean query;
 
     private final LinkedHashSet<File> logFiles = new LinkedHashSet<>();
 
@@ -97,6 +98,18 @@ public class FileParam {
 
     public LinkedHashSet<File> getLogFiles() {
         return logFiles;
+    }
+
+    /**
+     * 标记本次发现是否来自用户查询，仅查询路径受单次文件数上限约束
+     */
+    public FileParam asQuery() {
+        query = true;
+        return this;
+    }
+
+    public boolean isQuery() {
+        return query;
     }
 
     // ********************内部类********************

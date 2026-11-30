@@ -93,7 +93,7 @@ public class QueryController {
                         "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
                         "磁盘索引目录：" + resolveIndexDirDesc(),
                         "临时文件目录：" + resolveTempDirDesc() + "；ZIP解压缓存保留" + appConfig.zipCacheRetainSec + "秒(滑动续期)",
-                        "普通日志与ZIP索引统一按刷新窗口保留，超出窗口后在下一次清扫时自动过期删除",
+                        "普通日志与ZIP索引统一按刷新窗口保留；窗口外索引在后续清扫中删除，在途查询和最近翻页文件会临时保留",
                         "查询结果临时文件：页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
                 .build();
     }

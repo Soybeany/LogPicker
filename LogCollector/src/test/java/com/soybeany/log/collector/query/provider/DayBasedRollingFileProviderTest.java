@@ -2,6 +2,7 @@ package com.soybeany.log.collector.query.provider;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.query.data.FileParam;
+import com.soybeany.log.core.model.LogException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -15,6 +16,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DayBasedRollingFileProviderTest {
@@ -119,6 +121,20 @@ class DayBasedRollingFileProviderTest {
         Set<File> files = newProvider().onGetFiles(param("2026-11-25 00:00:00", "2026-11-25 23:59:59"));
 
         assertEquals(Collections.singleton(zip), files, "应按压缩包文件名日期发现ZIP，发现阶段不应解压");
+    }
+
+    @Test
+    void testOnlyQueryPathEnforcesFileLimit() throws Exception {
+        for (int day = 1; day <= 11; day++) {
+            String date = String.format("2027-01-%02d", day);
+            writeLog("app.log." + date + ".log", date + " 12:00:00 INFO t u" + day + " {c}-file" + day);
+        }
+        DayBasedRollingFileProvider provider = newProvider();
+        FileParam background = param("2027-01-01 00:00:00", "2027-01-11 23:59:59");
+
+        assertEquals(11, provider.onGetFiles(background).size(), "刷新和清扫不应受查询文件数上限阻断");
+        assertThrows(LogException.class, () -> provider.onGetFiles(
+                param("2027-01-01 00:00:00", "2027-01-11 23:59:59").asQuery()));
     }
 
     @Test
