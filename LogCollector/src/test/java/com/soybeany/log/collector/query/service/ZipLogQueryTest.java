@@ -191,13 +191,17 @@ class ZipLogQueryTest {
 
         assertTrue(zip.delete(), "模拟历史ZIP被日志框架删除");
         service.sweepFiles(3);
-        assertEquals(0, indexMetas(indexDir).length, "源ZIP删除后应立即清扫索引，无需等待1小时");
+        assertEquals(1, indexMetas(indexDir).length, "源ZIP删除后仍应等待与普通日志一致的meta阈值");
+        File meta = indexMetas(indexDir)[0];
+        assertTrue(meta.setLastModified(System.currentTimeMillis() - 3_600_001L));
+        service.sweepFiles(3);
+        assertEquals(0, indexMetas(indexDir).length, "meta超过1小时后应清扫失效ZIP索引");
         service.close();
         assertFalse(extracted[0].exists(), "服务关闭后应清理解压产物");
     }
 
     @Test
-    void testZipIndexIsSweptWhenOutsideRefreshWindow() throws Exception {
+    void testZipIndexIsRetainedOutsideRefreshWindowLikePlainLogs() throws Exception {
         LocalDate date = LocalDate.now().minusDays(4);
         File zip = writeZip(new File(dir, "app.log." + date + ".log.zip"), new String[]{
                 date + " 12:00:00 INFO t u1 {c}-TAG-border_start-",
@@ -215,7 +219,7 @@ class ZipLogQueryTest {
 
         service.sweepFiles(3);
         assertTrue(zip.isFile(), "测试应保持源ZIP存在");
-        assertEquals(0, indexMetas(indexDir).length, "ZIP超出近3天窗口后应删除索引");
+        assertEquals(1, indexMetas(indexDir).length, "ZIP超出刷新窗口但源文件存在时应与普通日志一样保留索引");
     }
 
     @Test
@@ -229,6 +233,42 @@ class ZipLogQueryTest {
 
         assertTrue(msg.contains("初始化失败"), "损坏ZIP应转化为可诊断的文件初始化失败:" + msg);
         assertTrue(msg.contains("broken.zip"));
+    }
+
+    @Test
+    void testConfiguredTempDirectoryAndCacheRetention() throws Exception {
+        File zip = writeZip(new String[]{
+                "2026-11-25 12:00:01 INFO t u1 {c}-TAG-border_start-",
+                "2026-11-25 12:00:02 INFO t u1 {c}-configured-temp",
+                "2026-11-25 12:00:03 INFO t u1 {c}-TAG-border_end-",
+        });
+        File tempDir = new File(dir, "configured-temp");
+        LogCollectConfig config = newConfig()
+                .withLogTempDir(tempDir.getAbsolutePath())
+                .withZipCacheRetainSec(60);
+        FileProvider provider = param -> Collections.singleton(zip);
+        service = LogCollector.query(config).build(provider);
+
+        String content = service.simpleQueryWithMultiValueParam(param(true, 10), result -> {
+            File dataFile = result.context.logFileRefs.get(zip).dataFile;
+            assertTrue(dataFile.toPath().startsWith(tempDir.toPath().resolve("logpicker-zip-cache")));
+            return new DirectReadLogExporter().export(result);
+        });
+
+        assertTrue(content.contains("configured-temp"));
+        File queryDir = new File(tempDir, "logpicker-query");
+        File[] queryInstances = queryDir.listFiles();
+        assertNotNull(queryInstances);
+        assertEquals(1, queryInstances.length);
+        File[] pages = queryInstances[0].listFiles(file -> file.getName().endsWith(".page"));
+        assertNotNull(pages);
+        assertEquals(1, pages.length);
+
+        service.close();
+        assertFalse(queryInstances[0].exists(), "关闭服务后应删除查询结果实例目录");
+        File[] zipInstances = new File(tempDir, "logpicker-zip-cache").listFiles();
+        assertNotNull(zipInstances);
+        assertEquals(0, zipInstances.length, "关闭服务后应清空ZIP解压目录");
     }
 
     private QueryService newService(File zip) {

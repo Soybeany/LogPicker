@@ -67,6 +67,15 @@ public class LogCollectConfig implements Cloneable {
      * 查询结果保留的时间
      */
     public int resultRetainSec = 300;
+    public static final int DEFAULT_ZIP_CACHE_RETAIN_SEC = 24 * 60 * 60;
+    /**
+     * ZIP解压缓存未使用后的保留时间
+     */
+    public int zipCacheRetainSec = DEFAULT_ZIP_CACHE_RETAIN_SEC;
+    /**
+     * 查询结果与ZIP解压缓存的临时根目录；不配置时使用java.io.tmpdir
+     */
+    public String logTempDir;
     /**
      * 索引快照的存放目录；不配置时默认使用日志文件同级的 logpicker-index 目录
      */
@@ -155,6 +164,16 @@ public class LogCollectConfig implements Cloneable {
     public LogCollectConfig withResultRetainSec(int resultRetainSec) {
         this.resultRetainSec = resultRetainSec;
         configMd5Cache = null;
+        return this;
+    }
+
+    public LogCollectConfig withZipCacheRetainSec(int zipCacheRetainSec) {
+        this.zipCacheRetainSec = zipCacheRetainSec;
+        return this;
+    }
+
+    public LogCollectConfig withLogTempDir(String logTempDir) {
+        this.logTempDir = logTempDir;
         return this;
     }
 

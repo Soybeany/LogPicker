@@ -92,7 +92,9 @@ public class QueryController {
                         "跨天滚动：当天日志重命名为历史文件后，索引组会自动迁移到新文件名，无需全量重建",
                         "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
                         "磁盘索引目录：" + resolveIndexDirDesc(),
-                        "查询结果临时文件：系统临时目录下的logpicker-query，页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
+                        "临时文件目录：" + resolveTempDirDesc() + "；ZIP解压缓存保留" + appConfig.zipCacheRetainSec + "秒(滑动续期)",
+                        "普通日志与ZIP索引统一按源文件存在性保留，源文件删除且meta超过1小时后清扫",
+                        "查询结果临时文件：页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
                 .build();
     }
 
@@ -133,6 +135,11 @@ public class QueryController {
             refreshExecutor.scheduleWithFixedDelay(this::triggerRefreshQuietly,
                     appConfig.indexRefreshIntervalSec, appConfig.indexRefreshIntervalSec, TimeUnit.SECONDS);
         }
+    }
+
+    private String resolveTempDirDesc() {
+        return null != appConfig.logTempDir && !appConfig.logTempDir.trim().isEmpty()
+                ? appConfig.logTempDir : System.getProperty("java.io.tmpdir");
     }
 
     /**

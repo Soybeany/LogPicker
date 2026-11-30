@@ -34,9 +34,9 @@ public class QueryTempFileStore implements Closeable {
     }
 
     /**
-     * 供测试使用：显式指定基目录
+     * 显式指定存储目录
      */
-    QueryTempFileStore(File baseDir, long resultStaleMs) {
+    public QueryTempFileStore(File baseDir, long resultStaleMs) {
         this.baseDir = baseDir;
         this.orphanStaleMs = Math.max(MIN_ORPHAN_STALE_MS, 3 * resultStaleMs);
         this.dir = new File(baseDir, UUID.randomUUID().toString());

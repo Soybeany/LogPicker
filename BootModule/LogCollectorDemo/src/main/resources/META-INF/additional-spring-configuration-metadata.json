@@ -77,6 +77,17 @@
       "description": "查询结果保留的秒数(滑动续期)，决定resultId有效期与临时文件清理阈值."
     },
     {
+      "name": "config.log-temp-dir",
+      "type": "java.lang.String",
+      "description": "查询结果与ZIP解压缓存的临时根目录；留空时使用java.io.tmpdir."
+    },
+    {
+      "name": "config.zip-cache-retain-sec",
+      "type": "java.lang.Integer",
+      "description": "ZIP解压缓存停止使用后的保留秒数，必须大于0.",
+      "defaultValue": 86400
+    },
+    {
       "name": "config.index-refresh-interval-sec",
       "type": "java.lang.Integer",
       "description": "磁盘索引的定时刷新间隔(秒)，0表示关闭；定时刷新负责预建索引，清扫由独立任务执行."

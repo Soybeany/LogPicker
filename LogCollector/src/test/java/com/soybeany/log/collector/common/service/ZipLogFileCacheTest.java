@@ -185,6 +185,34 @@ class ZipLogFileCacheTest {
         }
     }
 
+    @Test
+    void testConfiguredDirectoryAndRetentionCleanup() throws Exception {
+        File tempDir = new File(dir, "configured-temp");
+        File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
+        File dataFile;
+        try (ZipLogFileCache cache = new ZipLogFileCache(tempDir, 60_000L)) {
+            LogFileRef ref = cache.resolve(zip);
+            dataFile = ref.dataFile;
+            assertTrue(dataFile.toPath().startsWith(tempDir.toPath().resolve("logpicker-zip-cache")));
+            File marker = new File(dataFile.getParentFile(), dataFile.getName() + ".meta");
+            assertTrue(dataFile.setLastModified(System.currentTimeMillis() - 120_000L));
+            assertTrue(marker.setLastModified(System.currentTimeMillis() - 120_000L));
+            File fresh = new File(dataFile.getParentFile(), "fresh.log");
+            assertTrue(fresh.createNewFile());
+
+            cache.sweepStale();
+
+            assertFalse(dataFile.exists(), "超过配置保留时间的解压文件应删除");
+            assertFalse(marker.exists(), "过期marker应一并删除");
+            assertTrue(fresh.exists(), "未超过保留时间的文件应保留");
+        }
+    }
+
+    @Test
+    void testNonPositiveRetentionIsRejected() {
+        assertThrows(LogException.class, () -> new ZipLogFileCache(dir, 0));
+    }
+
     private File writeZip(File file, String[] entryNames, String[] contents) throws Exception {
         try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(file.toPath()))) {
             for (int i = 0; i < entryNames.length; i++) {

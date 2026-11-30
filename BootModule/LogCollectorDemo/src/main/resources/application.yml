@@ -37,6 +37,10 @@ config:
   max-lines-per-result-with-no-uid: 20
   # 查询结果保留的时间(滑动续期：每次续查会重新计时)，分页间隔超过该值会提示resultId过期
   result-retain-sec: 120
+# 查询结果与ZIP解压缓存的临时根目录，留空使用java.io.tmpdir；服务关闭时清理当前实例内容
+log-temp-dir:
+# ZIP解压缓存停止使用后的保留秒数，默认86400(24小时)，必须大于0
+zip-cache-retain-sec: 86400
   # 磁盘索引的定时刷新间隔(秒)，0表示关闭；由定时器扫描增量写入磁盘索引，查询路径不实时扫描
   index-refresh-interval-sec: 30
   # 定时刷新覆盖最近N天的文件(含历史文件)，历史文件首次全量建索引后刷新仅做增量检查

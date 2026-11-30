@@ -119,7 +119,7 @@ public class QueryService implements Closeable {
     }
 
     /**
-     * 清扫最近N天范围对应的过期临时文件(查询结果/分页状态)、孤儿索引与窗口外ZIP索引。<br/>
+     * 清扫最近N天范围对应的过期临时文件(查询结果/分页状态)、孤儿索引。<br/>
      * 与refreshIndexes相互独立，可分别投递到不同工作线程并行执行，<br/>
      * 使清扫节奏不被长扫描阻塞
      */
@@ -131,7 +131,7 @@ public class QueryService implements Closeable {
     }
 
     /**
-     * 清扫指定文件范围的过期临时文件、孤儿索引与窗口外ZIP索引(幂等，可重复调用)
+     * 清扫指定文件范围的过期临时文件与孤儿索引文件(幂等，可重复调用)
      */
     public void sweepFiles(FileParam param) {
         queryResultService.sweepFiles(param);

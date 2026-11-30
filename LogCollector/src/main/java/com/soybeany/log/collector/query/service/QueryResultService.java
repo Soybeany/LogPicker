@@ -100,8 +100,14 @@ public class QueryResultService implements Closeable {
         for (int i = 0; i < resultLocks.length; i++) {
             resultLocks[i] = new ReentrantLock();
         }
-        this.tempFileStore = new QueryTempFileStore((logCollectConfig.resultRetainSec + 60L) * 1000L);
-        this.zipLogFileCache = new ZipLogFileCache();
+        File tempDir = null != logCollectConfig.logTempDir && !logCollectConfig.logTempDir.trim().isEmpty()
+                ? new File(logCollectConfig.logTempDir) : new File(System.getProperty("java.io.tmpdir"));
+        if (logCollectConfig.zipCacheRetainSec <= 0) {
+            throw new LogException("zipCacheRetainSec必须大于0");
+        }
+        this.tempFileStore = new QueryTempFileStore(new File(tempDir, "logpicker-query"),
+                (logCollectConfig.resultRetainSec + 60L) * 1000L);
+        this.zipLogFileCache = new ZipLogFileCache(tempDir, logCollectConfig.zipCacheRetainSec * 1000L);
     }
 
     // ****************************************公开方法****************************************
@@ -167,7 +173,7 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 清扫过期的查询结果临时文件、孤儿索引与刷新窗口外的ZIP索引(幂等，可重复调用)。<br/>
+     * 清扫过期的查询结果临时文件与孤儿索引(日志已删除的整组索引、flush中断残留等)。<br/>
      * 与refreshIndexes相互独立，可并行执行：资源无交集，且索引清扫仅针对
      * 超过阈值(1小时)的残留文件，不会误删并发flush正在写入的文件
      */
@@ -175,8 +181,7 @@ public class QueryResultService implements Closeable {
         try {
             // 清扫过期/孤儿查询结果临时文件
             tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
-            // 清扫孤儿索引文件(日志已删除的整组索引、flush中断残留等)；
-            // 同样合并待补建队列，使超出刷新窗口的历史文件所在目录也被覆盖
+            // 清扫孤儿索引文件；合并待补建队列，使其所在目录也被覆盖
             List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
             for (File pending : pendingIndexFiles) {
                 if (pending.isFile() && !logFiles.contains(pending)) {
@@ -233,14 +238,12 @@ public class QueryResultService implements Closeable {
                 dirs.add(new File(logCollectConfig.indexSnapshotDir));
             }
             dirs.addAll(knownIndexDirs);
-            Set<File> retainedFiles = new HashSet<>(logFiles);
-            retainedFiles.addAll(pendingIndexFiles);
             for (File logFile : logFiles) {
                 dirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             }
             knownIndexDirs.addAll(dirs);
             for (File dir : dirs) {
-                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS, retainedFiles);
+                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS);
             }
         } catch (Exception ignored) {
             // 清扫失败不影响刷新主流程

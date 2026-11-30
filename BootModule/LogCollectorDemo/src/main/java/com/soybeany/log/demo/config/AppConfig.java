@@ -29,6 +29,8 @@ public class AppConfig {
     public int maxLinesPerResultWithNoUid;
     public int defaultMaxResultCount;
     public int resultRetainSec;
+    public String logTempDir;
+    public int zipCacheRetainSec = com.soybeany.log.collector.common.data.LogCollectConfig.DEFAULT_ZIP_CACHE_RETAIN_SEC;
     public String indexSnapshotDir;
     public int indexRefreshIntervalSec;
     public int indexRefreshDays;
@@ -87,6 +89,14 @@ public class AppConfig {
         this.resultRetainSec = resultRetainSec;
     }
 
+    public void setZipCacheRetainSec(int zipCacheRetainSec) {
+        this.zipCacheRetainSec = zipCacheRetainSec;
+    }
+
+    public void setLogTempDir(String logTempDir) {
+        this.logTempDir = logTempDir;
+    }
+
     public void setIndexSnapshotDir(String indexSnapshotDir) {
         this.indexSnapshotDir = indexSnapshotDir;
     }
@@ -110,6 +120,8 @@ public class AppConfig {
                 .withMaxLinesPerResultWithNoUid(maxLinesPerResultWithNoUid)
                 .withDefaultMaxResultCount(defaultMaxResultCount)
                 .withResultRetainSec(resultRetainSec)
+                .withZipCacheRetainSec(zipCacheRetainSec)
+                .withLogTempDir(logTempDir)
                 .withIndexSnapshotDir(indexSnapshotDir);
     }
 

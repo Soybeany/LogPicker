@@ -1,6 +1,7 @@
 package com.soybeany.log.collector.common.service;
 
 import com.soybeany.config.BDCipherUtils;
+import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.model.LogFileRef;
 import com.soybeany.log.core.model.LogException;
 
@@ -23,10 +24,10 @@ import java.util.zip.ZipFile;
  */
 public class ZipLogFileCache implements Closeable {
 
-    private static final long STALE_MS = 24 * 60 * 60 * 1000L;
     private static final long SWEEP_INTERVAL_MS = 60 * 60 * 1000L;
     private static final int LOCK_COUNT = 64;
 
+    private final long staleMs;
     private final File baseDir;
     private final File instanceDir;
     private final ReentrantLock[] locks = new ReentrantLock[LOCK_COUNT];
@@ -35,7 +36,15 @@ public class ZipLogFileCache implements Closeable {
     private volatile boolean closed;
 
     public ZipLogFileCache() {
-        baseDir = new File(System.getProperty("java.io.tmpdir"), "logpicker-zip-cache");
+        this(new File(System.getProperty("java.io.tmpdir")), LogCollectConfig.DEFAULT_ZIP_CACHE_RETAIN_SEC * 1000L);
+    }
+
+    public ZipLogFileCache(File tempDir, long staleMs) {
+        if (staleMs <= 0) {
+            throw new LogException("ZIP解压缓存保留时间必须大于0");
+        }
+        this.staleMs = staleMs;
+        this.baseDir = new File(tempDir, "logpicker-zip-cache");
         if (!baseDir.isDirectory() && !baseDir.mkdirs() && !baseDir.isDirectory()) {
             throw new LogException("无法创建ZIP日志缓存目录:" + baseDir.getAbsolutePath());
         }
@@ -174,12 +183,17 @@ public class ZipLogFileCache implements Closeable {
                 return;
             }
             lastSweepAt = now;
-            File[] files = instanceDir.listFiles();
-            if (null != files) {
-                for (File file : files) {
-                    if (file.isFile() && now - file.lastModified() > STALE_MS) {
-                        deleteQuietly(file);
-                    }
+            sweepStale();
+        }
+    }
+
+    void sweepStale() {
+        long now = System.currentTimeMillis();
+        File[] files = instanceDir.listFiles();
+        if (null != files) {
+            for (File file : files) {
+                if (file.isFile() && now - file.lastModified() > staleMs) {
+                    deleteQuietly(file);
                 }
             }
         }
