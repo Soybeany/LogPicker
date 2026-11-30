@@ -2,7 +2,6 @@ package com.soybeany.log.collector.query.service;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.data.LogIndexes;
-import com.soybeany.log.collector.common.service.BaseScanService;
 import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
@@ -64,7 +63,6 @@ public class QueryResultService implements Closeable {
     private final RangeService rangeService;
     private final LogIndexService logIndexService;
     private final ScanService scanService;
-    private final IDataHolder<LogIndexes> indexesHolder;
     private final IDataHolder<QueryResult> resultHolder;
     /**
      * 查询结果的临时文件存储：页面结果与跨页残留状态落盘，内存不驻留
@@ -86,14 +84,13 @@ public class QueryResultService implements Closeable {
 
     public QueryResultService(LogCollectConfig logCollectConfig, FileProvider fileProvider,
                               List<ModuleFactory> moduleFactories, RangeService rangeService,
-                              IDataHolder<LogIndexes> indexesHolder, IDataHolder<QueryResult> resultHolder) {
+                              IDataHolder<QueryResult> resultHolder) {
         this.logCollectConfig = logCollectConfig;
         this.fileProvider = fileProvider;
         this.moduleFactories = moduleFactories;
         this.rangeService = rangeService;
         this.logIndexService = new LogIndexService(logCollectConfig, rangeService);
         this.scanService = new ScanService(logCollectConfig);
-        this.indexesHolder = indexesHolder;
         this.resultHolder = resultHolder;
         this.tempFileStore = new QueryTempFileStore((logCollectConfig.resultRetainSec + 60L) * 1000L);
     }
@@ -106,9 +103,6 @@ public class QueryResultService implements Closeable {
         // 先停清扫线程，避免其与目录删除并发执行
         sweepExecutor.shutdownNow();
         tempFileStore.close();
-        if (null != indexesHolder) {
-            indexesHolder.close();
-        }
         if (null != resultHolder) {
             resultHolder.close();
         }
@@ -156,7 +150,7 @@ public class QueryResultService implements Closeable {
         for (File logFile : logFiles) {
             try {
                 // 增量在updateAndGet内部flush进磁盘索引，随后释放
-                scanService.updateAndGet(msg -> {}, indexesHolder, logFile);
+                scanService.updateAndGet(msg -> {}, logFile);
                 pendingIndexFiles.remove(logFile);
             } catch (Exception e) {
                 // 跨天瞬间新文件可能为空、或文件正被日志框架滚动；本文件失败不中断本轮其余文件
@@ -354,49 +348,16 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 查询用的索引单元，按syncScan开关分两条路径：<br/>
-     * - 开启：复用缓存单元同步增量补扫(含历史文件首次全量建索引)，保证数据新鲜，补扫后增量已落盘并释放内存<br/>
-     * - 关闭(默认)：只读加载磁盘索引，无索引时给出引导提示，扫描交给refreshIndexes定时/手动触发<br/>
-     * 内存仅持有单元元信息(扫描进度、临时包等)，索引数据仍在磁盘，不构成内存驻留。<br/>
-     * 并发flush若存在多实例场景，由DiskIndexStore的flush锁与meta重同步保证安全
+     * 查询用的索引单元仅在当前请求内持有，任务结束后由调用方释放。<br/>
+     * - 开启同步补扫：从磁盘恢复后增量补扫，保证数据新鲜<br/>
+     * - 关闭(默认)：只读加载磁盘索引，无索引时交给refreshIndexes补建
      */
     private LogIndexes getQueryIndexes(File logFile, boolean syncScan, List<String> msgs, QueryDiagnostics diagnostics) {
-        String unitKey = BaseScanService.getUnitKey(logFile);
-        LogIndexes indexes = null != indexesHolder ? indexesHolder.get(unitKey) : null;
-        if (null != indexes) {
-            // 开启同步补扫时，复用缓存单元做增量扫描
-            if (syncScan) {
-                diagnostics.syncIndexScan();
-                long startNanos = System.nanoTime();
-                try {
-                    LogIndexes updated = logIndexService.updateAndGetIndexes(msgs::add, indexesHolder, logFile);
-                    diagnostics.memoryIndexHit();
-                    return updated;
-                } catch (Exception e) {
-                    diagnostics.indexError();
-                    diagnostics.fileIssue(logFile.getAbsolutePath(), "同步补扫失败:" + e.getMessage());
-                    msgs.add("“" + logFile.getName() + "”同步补扫失败，使用既有索引:" + e.getMessage());
-                } finally {
-                    diagnostics.recordQueryStage("同步补扫", System.nanoTime() - startNanos);
-                }
-            }
-            try {
-                indexes.check(logCollectConfig);
-                diagnostics.memoryIndexHit();
-                return indexes;
-            } catch (LogException e) {
-                diagnostics.indexError();
-                diagnostics.fileIssue(logFile.getAbsolutePath(), "内存索引失效:" + e.getMessage());
-                if (null != indexesHolder) {
-                    indexesHolder.remove(unitKey);
-                }
-            }
-        }
         if (syncScan) {
             diagnostics.syncIndexScan();
             long startNanos = System.nanoTime();
             try {
-                LogIndexes scanned = logIndexService.updateAndGetIndexes(msgs::add, indexesHolder, logFile);
+                LogIndexes scanned = logIndexService.updateAndGetIndexes(msgs::add, logFile);
                 diagnostics.indexMiss();
                 msgs.add("“" + logFile.getName() + "”已同步建索引(扫描位置:" + scanned.scannedBytes + ")");
                 return scanned;
@@ -409,7 +370,7 @@ public class QueryResultService implements Closeable {
             }
         }
         // 只读加载磁盘索引，不在查询路径上实时扫描（扫描由refreshIndexes触发）
-        indexes = logIndexService.restoreFromDisk(logFile);
+        LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
         if (null == indexes) {
             diagnostics.indexMiss();
             indexes = new LogIndexes(logCollectConfig, logFile);
@@ -420,10 +381,26 @@ public class QueryResultService implements Closeable {
             diagnostics.diskIndexHit();
             msgs.add("“" + logFile.getName() + "”索引已从磁盘加载(扫描位置:" + indexes.scannedBytes + ")");
         }
-        if (null != indexesHolder) {
-            indexesHolder.put(unitKey, indexes, logCollectConfig.indexRetainSec);
-        }
         return indexes;
+    }
+
+    public void restoreIndexes(QueryResult result) {
+        for (File logFile : result.context.queryRanges.keySet()) {
+            if (result.indexesMap.containsKey(logFile)) {
+                continue;
+            }
+            LogIndexes indexes = logIndexService.restoreFromDisk(logFile);
+            if (null == indexes) {
+                throw new LogException("续查时无法恢复“" + logFile.getName() + "”的磁盘索引，请重新查询");
+            }
+            result.indexesMap.put(logFile, QueryIndexes.getNew(logIndexService, indexes));
+            result.context.indexesMap.put(logFile, indexes);
+        }
+    }
+
+    public void releaseIndexes(QueryResult result) {
+        result.indexesMap.clear();
+        result.context.indexesMap.clear();
     }
 
     /**

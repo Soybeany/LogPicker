@@ -2,7 +2,6 @@ package com.soybeany.log.collector.common;
 
 import com.soybeany.log.collector.LogCollector;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
-import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.exporter.BaseLogExporter;
@@ -33,7 +32,7 @@ public class LogQueryService {
             "^\\[(?<time>.{17})] \\[(?<level>INFO|WARN|ERROR)] \\[(?<uid>.*?)] \\[(?<thread>.+?)] \\{(?<pos>.+?)}-(?<content>.*)",
             "^TAG-(?<key>.+?)-(?<value>.*)",
             "yy-MM-dd HH:mm:ss"
-    ).withTagsToIndex(Arrays.asList("url", "user")).withIndexRetainSec(1800);
+    ).withTagsToIndex(Arrays.asList("url", "user"));
 
     private final FileProvider fileProvider = new DayBasedRollingFileProvider(
             "D:\\EFB_Logs\\sysAudit",
@@ -42,11 +41,9 @@ public class LogQueryService {
             config
     );
 
-    private final IDataHolder<LogIndexes> indexesHolder = new StdMemDataHolder<>(config.maxFileIndexesRetain);
     private final IDataHolder<QueryResult> resultHolder = new StdMemDataHolder<>(config.maxResultRetain);
     private final QueryService queryService = LogCollector
             .query(config)
-            .indexesHolder(indexesHolder)
             .resultHolder(resultHolder)
             .build(fileProvider);
 
@@ -63,7 +60,6 @@ public class LogQueryService {
     }
 
     public void stop() throws IOException {
-        indexesHolder.close();
         resultHolder.close();
     }
 

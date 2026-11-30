@@ -7,7 +7,6 @@ import com.soybeany.log.collector.common.service.LogIndexService;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.core.model.FileRange;
 import com.soybeany.log.core.util.TimeUtils;
-import com.soybeany.util.cache.IDataHolder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -86,13 +85,9 @@ class DiskIndexStoreTest {
         return new LogIndexService(newConfig(LINE_REGEX), new RangeService(newConfig(LINE_REGEX)));
     }
 
-    private StubHolder holder() {
-        return new StubHolder();
-    }
-
     private LogIndexes scan(LogIndexService service, File file) {
         try {
-            return service.updateAndGetIndexes(msgs::add, holder(), file);
+            return service.updateAndGetIndexes(msgs::add, file);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -176,7 +171,7 @@ class DiskIndexStoreTest {
         writeLines(file, APPEND_LINES, true);
         List<String> msgs2 = new ArrayList<>();
         LogIndexService service2 = newService();
-        LogIndexes indexes = service2.updateAndGetIndexes(msgs2::add, new StubHolder(), file);
+        LogIndexes indexes = service2.updateAndGetIndexes(msgs2::add, file);
 
         // 应从磁盘索引恢复，而非从0全量扫描
         assertTrue(msgs2.stream().anyMatch(msg -> msg.contains("已从磁盘索引恢复")), "应命中磁盘索引恢复:" + msgs2);
@@ -225,21 +220,22 @@ class DiskIndexStoreTest {
         File file = newLogFile(INIT_LINES);
         writeLines(file, APPEND_LINES, true);
         LogIndexService service = newService();
-        StubHolder holder = new StubHolder();
-        LogIndexes indexes = service.updateAndGetIndexes(msgs::add, holder, file);
+        LogIndexes indexes = service.updateAndGetIndexes(msgs::add, file);
 
-        // pack2(同uid u1)进入增量(delta)，尚未flush
+        // pack2(同uid u1)进入下一次增量扫描并归并到磁盘
         writeLines(file, PACK2_LINES, true);
-        service.updateAndGetIndexes(msgs::add, holder, file);
+        service.updateAndGetIndexes(msgs::add, file);
+        indexes = LogIndexes.restore(newConfig(LINE_REGEX), file);
+        assertNotNull(indexes);
 
-        // 磁盘(pack1)与增量(pack2)的范围都应返回
+        // 两次flush写入的uid范围应可从最新磁盘索引完整读取
         LinkedList<FileRange> ranges = indexes.store.getUidRanges("u1");
         String[] allLines = concat(INIT_LINES, concat(APPEND_LINES, PACK2_LINES));
         long pack2Start = lineOffset(allLines, INIT_LINES.length + APPEND_LINES.length);
         assertEquals(2, ranges.size(), "uid范围应合并磁盘与增量两部分:" + ranges);
         assertEquals(0L, ranges.get(0).from, "第一段应为磁盘部分的pack1范围");
         assertEquals(pack2Start, ranges.get(1).from, "第二段应为增量部分的pack2范围");
-        // 批量筛选应同时命中磁盘与增量中的uid
+        // 批量筛选应命中已落盘的uid
         Set<String> filtered = indexes.store.filterExistingUids(Arrays.asList("u1", "not-exist"));
         assertEquals(Collections.singleton("u1"), filtered, "批量筛选应合并磁盘与增量判断:" + filtered);
         assertTrue(indexes.store.containUid("u1"));
@@ -251,13 +247,12 @@ class DiskIndexStoreTest {
         // 第一次flush(gen1)，查询端持有旧代引用
         File file = newLogFile(INIT_LINES);
         LogIndexService service = newService();
-        StubHolder holder = new StubHolder();
-        service.updateAndGetIndexes(msgs::add, holder, file);
+        service.updateAndGetIndexes(msgs::add, file);
         LogIndexes queryIndexes = LogIndexes.restore(newConfig(LINE_REGEX), file);
 
         // 第二次flush(gen2)，旧代(gen1)文件被删除
         writeLines(file, APPEND_LINES, true);
-        service.updateAndGetIndexes(msgs::add, holder, file);
+        service.updateAndGetIndexes(msgs::add, file);
 
         // 旧实例的读取应自愈成功(自动重读meta并切换代际)
         assertEquals(millis("2026-11-11 16:00:05"), queryIndexes.store.timeLastKey(), "时间索引应自愈读取到最新代际");
@@ -328,7 +323,7 @@ class DiskIndexStoreTest {
         LogCollectConfig config = newConfig(LINE_REGEX).withTagsToIndex(Collections.singleton("url"));
         File file = newLogFile(TAG_LINES);
         LogIndexService service = new LogIndexService(config, new RangeService(config));
-        service.updateAndGetIndexes(msgs::add, holder(), file);
+        service.updateAndGetIndexes(msgs::add, file);
 
         LogIndexes restored = LogIndexes.restore(config, file);
         assertNotNull(restored, "索引恢复失败:" + msgs);
@@ -356,8 +351,7 @@ class DiskIndexStoreTest {
                 "2026-11-11 16:00:05 INFO t1 u1 {c}-TAG-border_end-",
         });
         LogIndexService service = new LogIndexService(config, new RangeService(config));
-        StubHolder holder = holder();
-        service.updateAndGetIndexes(msgs::add, holder, file);
+        service.updateAndGetIndexes(msgs::add, file);
         writeLines(file, new String[]{
                 "2026-11-11 16:00:06 INFO t2 u2 {c}-TAG-border_start-",
                 "2026-11-11 16:00:07 INFO t2 u2 {c}-TAG-url-/c",
@@ -365,7 +359,7 @@ class DiskIndexStoreTest {
                 "2026-11-11 16:00:09 INFO t2 u2 {c}-TAG-method-post",
                 "2026-11-11 16:00:10 INFO t2 u2 {c}-TAG-border_end-",
         }, true);
-        service.updateAndGetIndexes(msgs::add, holder, file);
+        service.updateAndGetIndexes(msgs::add, file);
 
         LogIndexes restored = LogIndexes.restore(config, file);
         assertNotNull(restored, "索引恢复失败:" + msgs);
@@ -463,39 +457,6 @@ class DiskIndexStoreTest {
         String[] result = Arrays.copyOf(a, a.length + b.length);
         System.arraycopy(b, 0, result, a.length, b.length);
         return result;
-    }
-
-    private static class StubHolder implements IDataHolder<LogIndexes> {
-        private final Map<String, LogIndexes> map = new HashMap<>();
-
-        @Override
-        public LogIndexes put(String id, LogIndexes obj, int expiryInSec) {
-            return map.put(id, obj);
-        }
-
-        @Override
-        public LogIndexes get(String id) {
-            return map.get(id);
-        }
-
-        @Override
-        public LogIndexes remove(String id) {
-            return map.remove(id);
-        }
-
-        @Override
-        public Collection<LogIndexes> getAll() {
-            return map.values();
-        }
-
-        @Override
-        public void clear() {
-            map.clear();
-        }
-
-        @Override
-        public void close() {
-        }
     }
 
 }

@@ -64,17 +64,9 @@ public class LogCollectConfig implements Cloneable {
      */
     public int defaultMaxResultCount = 30;
     /**
-     * 在内存中最多持有的文件索引数（当值不为正数时不保留）
-     */
-    public int maxFileIndexesRetain = 10;
-    /**
      * 在内存中最多持有的结果数（当值不为正数时不保留）
      */
     public int maxResultRetain = 10;
-    /**
-     * 索引保留的时间
-     */
-    public int indexRetainSec = 300;
     /**
      * 查询结果保留的时间
      */
@@ -164,20 +156,8 @@ public class LogCollectConfig implements Cloneable {
         return this;
     }
 
-    public LogCollectConfig withMaxFileIndexesRetain(int count) {
-        this.maxFileIndexesRetain = count;
-        configMd5Cache = null;
-        return this;
-    }
-
     public LogCollectConfig withMaxResultRetain(int count) {
         this.maxResultRetain = count;
-        configMd5Cache = null;
-        return this;
-    }
-
-    public LogCollectConfig withIndexRetainSec(int sec) {
-        this.indexRetainSec = sec;
         configMd5Cache = null;
         return this;
     }

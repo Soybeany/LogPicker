@@ -1,7 +1,6 @@
 package com.soybeany.log.collector;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
-import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.factory.KeyContainsModuleFactory;
@@ -31,7 +30,6 @@ public class LogCollector {
     public static class QueryBuilder {
         private final LogCollectConfig logCollectConfig;
         private final List<ModuleFactory> factories = new LinkedList<>();
-        private IDataHolder<LogIndexes> indexesHolder;
         private IDataHolder<QueryResult> resultHolder;
 
         public QueryBuilder(LogCollectConfig logCollectConfig) {
@@ -51,18 +49,13 @@ public class LogCollector {
             return this;
         }
 
-        public QueryBuilder indexesHolder(IDataHolder<LogIndexes> holder) {
-            this.indexesHolder = holder;
-            return this;
-        }
-
         public QueryBuilder resultHolder(IDataHolder<QueryResult> holder) {
             this.resultHolder = holder;
             return this;
         }
 
         public QueryService build(FileProvider fileProvider) {
-            return new QueryService(logCollectConfig, fileProvider, factories, indexesHolder, resultHolder);
+            return new QueryService(logCollectConfig, fileProvider, factories, resultHolder);
         }
 
         private void setupDefaultModuleFactories() {
@@ -72,9 +65,6 @@ public class LogCollector {
         }
 
         private void setupDefaultDataHolder() {
-            if (logCollectConfig.maxFileIndexesRetain > 0) {
-                indexesHolder = new StdMemDataHolder<>(logCollectConfig.maxFileIndexesRetain);
-            }
             if (logCollectConfig.maxResultRetain > 0) {
                 resultHolder = new StdMemDataHolder<>(logCollectConfig.maxResultRetain);
             }

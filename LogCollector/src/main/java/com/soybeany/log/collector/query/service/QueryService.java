@@ -1,7 +1,6 @@
 package com.soybeany.log.collector.query.service;
 
 import com.soybeany.log.collector.common.data.LogCollectConfig;
-import com.soybeany.log.collector.common.data.LogIndexes;
 import com.soybeany.log.collector.common.model.loader.LogPackLoader;
 import com.soybeany.log.collector.common.model.loader.RangesLogLineLoader;
 import com.soybeany.log.collector.common.service.RangeService;
@@ -41,10 +40,10 @@ public class QueryService implements Closeable {
     private final RangeService rangeService;
 
     public QueryService(LogCollectConfig logCollectConfig, FileProvider fileProvider, List<ModuleFactory> moduleFactories,
-                        IDataHolder<LogIndexes> indexesHolder, IDataHolder<QueryResult> resultHolder) {
+                        IDataHolder<QueryResult> resultHolder) {
         this.logCollectConfig = logCollectConfig;
         this.rangeService = new RangeService(logCollectConfig);
-        this.queryResultService = new QueryResultService(logCollectConfig, fileProvider, moduleFactories, rangeService, indexesHolder, resultHolder);
+        this.queryResultService = new QueryResultService(logCollectConfig, fileProvider, moduleFactories, rangeService, resultHolder);
     }
 
     @Override
@@ -60,22 +59,26 @@ public class QueryService implements Closeable {
         QueryResult result = queryResultService.getResult(param);
         try {
             result.lock();
-            if (null == result.logPacks) {
-                try {
-                    READ_BYTES_LOCAL.set(0L);
-                    result.startTimeRecord();
-                    result.logPacks = queryLogPacks(result);
-                } finally {
-                    result.stopTimeRecord();
-                    READ_BYTES_LOCAL.remove();
+            try {
+                if (null == result.logPacks) {
+                    try {
+                        READ_BYTES_LOCAL.set(0L);
+                        result.startTimeRecord();
+                        result.logPacks = queryLogPacks(result);
+                    } finally {
+                        result.stopTimeRecord();
+                        READ_BYTES_LOCAL.remove();
+                    }
                 }
+            } catch (Exception e) {
+                throw new LogException(e);
+            } finally {
+                result.unlock();
             }
-        } catch (Exception e) {
-            throw new LogException(e);
+            return logExporter.export(result);
         } finally {
-            result.unlock();
+            queryResultService.releaseIndexes(result);
         }
-        return logExporter.export(result);
     }
 
     /**
@@ -140,6 +143,7 @@ public class QueryService implements Closeable {
         if (null == result.logPacks) {
             queryResultService.loadCarryOverState(result);
         }
+        queryResultService.restoreIndexes(result);
         List<LogPack> formalLogPacks = new LinkedList<>();
         boolean needMore;
         // 如果有未使用的结果，则直接使用

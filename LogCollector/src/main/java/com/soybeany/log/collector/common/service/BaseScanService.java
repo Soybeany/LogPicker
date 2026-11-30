@@ -7,9 +7,7 @@ import com.soybeany.log.collector.common.model.MsgRecorder;
 import com.soybeany.log.collector.common.model.loader.ILogLineLoader;
 import com.soybeany.log.collector.common.model.loader.LogPackLoader;
 import com.soybeany.log.collector.common.model.loader.SimpleLogLineLoader;
-import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.model.LogPack;
-import com.soybeany.util.cache.IDataHolder;
 
 import java.io.File;
 import java.io.IOException;
@@ -28,9 +26,9 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
         this.logCollectConfig = logCollectConfig;
     }
 
-    protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, IDataHolder<Unit> unitHolder, File file) throws IOException {
+    protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, File file) throws IOException {
         // 得到索引
-        Unit unit = getUnit(unitDesc, recorder, unitHolder, file);
+        Unit unit = getUnit(unitDesc, recorder, file);
         try {
             unit.lock.lock();
             long startByte = unit.scannedBytes;
@@ -104,33 +102,14 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
         }
     }
 
-    /**
-     * synchronized保证同一文件的并发查询不会各自创建索引（避免范围重复），也避免并发写同一快照
-     */
-    private synchronized Unit getUnit(String unitDesc, MsgRecorder recorder, IDataHolder<Unit> unitHolder, File file) {
-        String unitKey = getUnitKey(file);
-        Unit unit = null != unitHolder ? unitHolder.get(unitKey) : null;
-        try {
-            if (null != unit) {
-                unit.check(logCollectConfig);
-                return unit;
-            }
-        } catch (LogException e) {
-            recorder.write("重新创建“" + file.getName() + "”的" + unitDesc + "(" + e.getMessage() + ")");
-        }
+    private synchronized Unit getUnit(String unitDesc, MsgRecorder recorder, File file) {
         // 尝试从磁盘索引恢复，避免全量扫描
-        Unit snapshotUnit = onLoadSnapshot(logCollectConfig, file);
-        if (null != snapshotUnit) {
-            recorder.write("“" + file.getName() + "”的" + unitDesc + "已从磁盘索引恢复(扫描位置:" + snapshotUnit.scannedBytes + ")");
-            unit = snapshotUnit;
+        Unit unit = onLoadSnapshot(logCollectConfig, file);
+        if (null != unit) {
+            recorder.write("“" + file.getName() + "”的" + unitDesc + "已从磁盘索引恢复(扫描位置:" + unit.scannedBytes + ")");
+            return unit;
         }
-        if (null == unit) {
-            unit = onGetNewUnit(logCollectConfig, file);
-        }
-        if (null != unitHolder) {
-            unitHolder.put(unitKey, unit, logCollectConfig.indexRetainSec);
-        }
-        return unit;
+        return onGetNewUnit(logCollectConfig, file);
     }
 
     /**
@@ -138,13 +117,6 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
      */
     protected Unit onLoadSnapshot(LogCollectConfig config, File file) {
         return null;
-    }
-
-    /**
-     * 单元的缓存key(与磁盘索引组共用日志路径key)，刷新与查询路径共用
-     */
-    public static String getUnitKey(File logFile) {
-        return DiskIndexStore.getStoreKey(logFile);
     }
 
 }

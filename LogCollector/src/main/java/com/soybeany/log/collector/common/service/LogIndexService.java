@@ -9,7 +9,6 @@ import com.soybeany.log.core.model.LogLine;
 import com.soybeany.log.core.model.LogPack;
 import com.soybeany.log.core.model.LogTag;
 import com.soybeany.log.core.util.TimeUtils;
-import com.soybeany.util.cache.IDataHolder;
 
 import java.io.File;
 import java.io.IOException;
@@ -89,8 +88,8 @@ public class LogIndexService extends BaseScanService<LogIndexes> {
         indexes.store.indexUidRanges(rangeService, logPack.uid, logPack.ranges);
     }
 
-    public LogIndexes updateAndGetIndexes(MsgRecorder recorder, IDataHolder<LogIndexes> unitHolder, File file) throws IOException {
-        return updateAndGetUnit("索引", recorder, unitHolder, file);
+    public LogIndexes updateAndGetIndexes(MsgRecorder recorder, File file) throws IOException {
+        return updateAndGetUnit("索引", recorder, file);
     }
 
     /**

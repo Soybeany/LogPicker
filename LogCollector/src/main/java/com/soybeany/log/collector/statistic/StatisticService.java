@@ -44,7 +44,7 @@ public class StatisticService<Unit extends BaseUnit> extends BaseScanService<Uni
     }
 
     public Unit updateAndGetUnit(File file) throws IOException {
-        return updateAndGetUnit(unitDesc, msgRecorder, null, file);
+        return updateAndGetUnit(unitDesc, msgRecorder, file);
     }
 
 }

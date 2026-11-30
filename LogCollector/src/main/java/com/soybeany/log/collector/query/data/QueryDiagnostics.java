@@ -16,7 +16,6 @@ public class QueryDiagnostics {
 
     private int selectedFiles;
     private int rangeFiles;
-    private int memoryIndexHits;
     private int diskIndexHits;
     private int indexMisses;
     private int pendingIndexes;
@@ -32,10 +31,6 @@ public class QueryDiagnostics {
 
     public void setRangeFiles(int rangeFiles) {
         this.rangeFiles = rangeFiles;
-    }
-
-    public void memoryIndexHit() {
-        memoryIndexHits++;
     }
 
     public void diskIndexHit() {
@@ -90,10 +85,9 @@ public class QueryDiagnostics {
     }
 
     public void appendQueryMessages(List<String> messages) {
-        int indexHits = memoryIndexHits + diskIndexHits;
         messages.add("查询概况:{选中文件=" + selectedFiles
                 + ", 可查范围文件=" + rangeFiles
-                + ", 索引命中=" + indexHits + "(内存=" + memoryIndexHits + ",磁盘=" + diskIndexHits + ")"
+                + ", 索引命中=" + diskIndexHits
                 + ", 索引缺失=" + indexMisses
                 + ", 后台补建=" + pendingIndexes
                 + ", 同步补扫=" + syncIndexScans

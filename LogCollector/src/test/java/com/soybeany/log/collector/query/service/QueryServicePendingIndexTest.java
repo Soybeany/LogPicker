@@ -6,6 +6,7 @@ import com.soybeany.log.collector.common.service.DiskIndexStore;
 import com.soybeany.log.collector.query.exporter.DirectReadLogExporter;
 import com.soybeany.log.collector.query.exporter.LogExporter;
 import com.soybeany.log.collector.query.data.FileParam;
+import com.soybeany.log.collector.query.data.QueryResult;
 import com.soybeany.log.collector.query.provider.DayBasedRollingFileProvider;
 import com.soybeany.log.collector.query.provider.FileProvider;
 import com.soybeany.log.core.model.ResultInfo;
@@ -23,6 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -102,7 +104,7 @@ class QueryServicePendingIndexTest {
         assertTrue(result.contains("生效参数:{fromTime=2026-11-11 16:00:00, toTime=2026-11-11 16:01:00, "
                         + "countLimit=5, uidCount=1, syncScan=false, logFileCount=0}"),
                 "应显示默认值补齐后的生效参数:" + result);
-        assertTrue(result.contains("查询概况:{选中文件=1, 可查范围文件=0, 索引命中=0(内存=0,磁盘=0), "
+        assertTrue(result.contains("查询概况:{选中文件=1, 可查范围文件=0, 索引命中=0, "
                         + "索引缺失=1, 后台补建=1, 同步补扫=0, 索引异常=0}"),
                 "应显示索引命中、缺失和补建统计:" + result);
         assertTrue(result.contains("异常文件:{“" + history.getAbsolutePath() + "”=索引尚无时间数据}"),
@@ -126,7 +128,7 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("查询概况:{选中文件=2, 可查范围文件=1, 索引命中=0(内存=0,磁盘=0), "
+        assertTrue(result.contains("查询概况:{选中文件=2, 可查范围文件=1, 索引命中=0, "
                         + "索引缺失=2, 后台补建=0, 同步补扫=1, 索引异常=0}"),
                 "应统计空文件、同步补建和最终可查范围:" + result);
         assertTrue(result.contains("异常文件:{“" + empty.getAbsolutePath() + "”=空文件}"),
@@ -155,6 +157,53 @@ class QueryServicePendingIndexTest {
         assertTrue(result.contains("截断详情:{原因=已达结果上限且仍有候选数据, 本页结果=1, 结果上限=1, "
                         + "有下一页=true"), "达到上限且仍有数据时应显示可续查:" + result);
         assertTrue(result.contains("未完成临时记录=2"), "应显示剩余未完成临时记录:" + result);
+    }
+
+    @Test
+    void testIndexesReleasedAfterPageAndRestoredForContinuation() throws Exception {
+        File good = newLogFile("good.log", new String[]{
+                "2026-11-11 16:00:01 INFO t1 u1 {c}-TAG-border_start-",
+                "2026-11-11 16:00:02 INFO t1 u1 {c}-first",
+                "2026-11-11 16:00:03 INFO t1 u1 {c}-TAG-border_end-",
+                "2026-11-11 16:00:04 INFO t1 u2 {c}-TAG-border_start-",
+                "2026-11-11 16:00:05 INFO t1 u2 {c}-second",
+                "2026-11-11 16:00:06 INFO t1 u2 {c}-TAG-border_end-",
+                "2026-11-11 16:00:07 INFO t1 u3 {c}-TAG-border_start-",
+                "2026-11-11 16:00:08 INFO t1 u3 {c}-third",
+                "2026-11-11 16:00:09 INFO t1 u3 {c}-TAG-border_end-",
+        });
+        service = newService(Arrays.asList(good));
+        Map<String, String[]> param = new HashMap<>();
+        param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
+        param.put("toTime", new String[]{"2026-11-11 16:01:00"});
+        param.put("countLimit", new String[]{"1"});
+        param.put("syncScan", new String[]{"true"});
+        QueryResult[] first = new QueryResult[1];
+
+        String nextId = service.simpleQueryWithMultiValueParam(param, result -> {
+            first[0] = result;
+            assertFalse(result.indexesMap.isEmpty(), "请求执行期间应持有查询索引");
+            assertFalse(result.context.indexesMap.isEmpty(), "请求执行期间应持有日志索引");
+            return result.nextId;
+        });
+
+        assertNotNull(nextId, "第一页应生成续查ID");
+        assertTrue(first[0].indexesMap.isEmpty(), "第一页结束后应释放查询索引");
+        assertTrue(first[0].context.indexesMap.isEmpty(), "第一页结束后应释放日志索引");
+
+        Map<String, String[]> nextParam = new HashMap<>();
+        nextParam.put("resultId", new String[]{nextId});
+        QueryResult[] second = new QueryResult[1];
+        String content = service.simpleQueryWithMultiValueParam(nextParam, result -> {
+            second[0] = result;
+            assertFalse(result.indexesMap.isEmpty(), "续页应从磁盘恢复查询索引");
+            assertFalse(result.context.indexesMap.isEmpty(), "续页应从磁盘恢复日志索引");
+            return new DirectReadLogExporter().export(result);
+        });
+
+        assertTrue(content.contains("second"), "释放索引后续页仍应正确读取:" + content);
+        assertTrue(second[0].indexesMap.isEmpty(), "第二页结束后应再次释放查询索引");
+        assertTrue(second[0].context.indexesMap.isEmpty(), "第二页结束后应再次释放日志索引");
     }
 
     @Test
