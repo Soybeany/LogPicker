@@ -79,7 +79,7 @@
     {
       "name": "config.index-refresh-interval-sec",
       "type": "java.lang.Integer",
-      "description": "磁盘索引的定时刷新间隔(秒)，0表示关闭；定时刷新负责预建索引并顺带清扫临时文件."
+      "description": "磁盘索引的定时刷新间隔(秒)，0表示关闭；定时刷新负责预建索引，清扫由独立任务执行."
     },
     {
       "name": "config.index-refresh-days",
