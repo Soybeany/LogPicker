@@ -191,17 +191,13 @@ class ZipLogQueryTest {
 
         assertTrue(zip.delete(), "模拟历史ZIP被日志框架删除");
         service.sweepFiles(3);
-        assertEquals(1, indexMetas(indexDir).length, "源ZIP删除后仍应等待与普通日志一致的meta阈值");
-        File meta = indexMetas(indexDir)[0];
-        assertTrue(meta.setLastModified(System.currentTimeMillis() - 3_600_001L));
-        service.sweepFiles(3);
-        assertEquals(0, indexMetas(indexDir).length, "meta超过1小时后应清扫失效ZIP索引");
+        assertEquals(0, indexMetas(indexDir).length, "源ZIP删除后超出保留集合，应立即清扫索引");
         service.close();
         assertFalse(extracted[0].exists(), "服务关闭后应清理解压产物");
     }
 
     @Test
-    void testZipIndexIsRetainedOutsideRefreshWindowLikePlainLogs() throws Exception {
+    void testZipIndexIsSweptOutsideRefreshWindowLikePlainLogs() throws Exception {
         LocalDate date = LocalDate.now().minusDays(4);
         File zip = writeZip(new File(dir, "app.log." + date + ".log.zip"), new String[]{
                 date + " 12:00:00 INFO t u1 {c}-TAG-border_start-",
@@ -219,7 +215,7 @@ class ZipLogQueryTest {
 
         service.sweepFiles(3);
         assertTrue(zip.isFile(), "测试应保持源ZIP存在");
-        assertEquals(1, indexMetas(indexDir).length, "ZIP超出刷新窗口但源文件存在时应与普通日志一样保留索引");
+        assertEquals(0, indexMetas(indexDir).length, "ZIP超出刷新窗口但源文件存在时也应过期删除，与普通日志一致");
     }
 
     @Test

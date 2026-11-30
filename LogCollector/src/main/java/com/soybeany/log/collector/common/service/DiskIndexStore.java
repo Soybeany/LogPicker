@@ -1147,12 +1147,23 @@ public class DiskIndexStore {
 
     /**
      * 清扫索引目录中的孤儿文件，供定时/手动刷新周期调用：<br/>
-     * 1.对应日志文件已不存在(被滚动或删除)的整组索引文件；<br/>
+     * 1.不在保留文件集合(刷新窗口)中的整组索引；保留集合内源文件已不存在且meta过阈值的整组索引；<br/>
      * 2.无有效meta且全部文件超过阈值的残留(首次flush中断的半成品)；<br/>
      * 3.超过当前代际且超过阈值的崩溃残留文件与meta临时文件。<br/>
-     * 普通日志与ZIP索引使用相同标准：源文件不存在且meta过阈值时删除整组。
+     * 普通日志与ZIP索引使用相同标准：窗口外索引立即过期，孤儿文件按1小时阈值清理。
      */
     public static void sweepIndexDir(File indexDir, long staleThresholdMs) {
+        sweepIndexDir(indexDir, staleThresholdMs, null);
+    }
+
+    public static void sweepIndexDir(File indexDir, long staleThresholdMs, Set<File> retainedFiles) {
+        Set<String> retainedPaths = null;
+        if (null != retainedFiles) {
+            retainedPaths = new HashSet<>();
+            for (File file : retainedFiles) {
+                retainedPaths.add(file.getAbsolutePath());
+            }
+        }
         File[] files = indexDir.listFiles(File::isFile);
         if (null == files || 0 == files.length) {
             return;
@@ -1168,14 +1179,14 @@ public class DiskIndexStore {
         }
         for (Map.Entry<String, List<File>> entry : groups.entrySet()) {
             try {
-                sweepGroup(entry.getKey(), entry.getValue(), deadline);
+                sweepGroup(entry.getKey(), entry.getValue(), deadline, retainedPaths);
             } catch (Exception ignored) {
                 // 单组清理失败不影响其他组
             }
         }
     }
 
-    private static void sweepGroup(String baseName, List<File> files, long deadline) {
+    private static void sweepGroup(String baseName, List<File> files, long deadline, Set<String> retainedPaths) {
         File metaFile = new File(files.get(0).getParentFile(), baseName + META_SUFFIX);
         Meta meta = metaFile.isFile() ? loadMetaQuietly(metaFile) : null;
         if (null == meta) {
@@ -1189,6 +1200,21 @@ public class DiskIndexStore {
             }
             if (allStale) {
                 files.forEach(DiskIndexStore::deleteQuietly);
+            }
+            return;
+        }
+        if (null != retainedPaths && !retainedPaths.contains(meta.logFilePath)) {
+            String base = new File(metaFile.getParentFile(), baseName).getAbsolutePath();
+            synchronized (flushLockFor(base)) {
+                Meta latest = loadMetaQuietly(metaFile);
+                if (null != latest && !retainedPaths.contains(latest.logFilePath)) {
+                    File[] latestFiles = metaFile.getParentFile().listFiles((d, name) -> name.startsWith(baseName));
+                    if (null != latestFiles) {
+                        for (File file : latestFiles) {
+                            deleteQuietly(file);
+                        }
+                    }
+                }
             }
             return;
         }

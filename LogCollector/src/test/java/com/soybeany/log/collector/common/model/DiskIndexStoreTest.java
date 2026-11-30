@@ -295,6 +295,21 @@ class DiskIndexStoreTest {
     }
 
     @Test
+    void testSweepExpiresExistingLogIndexOutsideRefreshWindow() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L, Collections.singleton(file));
+        assertTrue(groupFiles(indexDir, base).size() > 0, "窗口内索引应保留");
+
+        DiskIndexStore.sweepIndexDir(indexDir, 3600_000L, Collections.emptySet());
+        assertTrue(file.isFile(), "测试应保持源日志存在");
+        assertEquals(0, groupFiles(indexDir, base).size(), "普通日志超出刷新窗口后应立即过期删除，与ZIP一致");
+    }
+
+    @Test
     void testSweepRemovesCrashLeftoversAboveCurrentGen() throws Exception {
         File file = newLogFile(INIT_LINES);
         scan(newService(), file);

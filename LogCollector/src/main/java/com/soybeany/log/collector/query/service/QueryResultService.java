@@ -173,15 +173,14 @@ public class QueryResultService implements Closeable {
     }
 
     /**
-     * 清扫过期的查询结果临时文件与孤儿索引(日志已删除的整组索引、flush中断残留等)。<br/>
-     * 与refreshIndexes相互独立，可并行执行：资源无交集，且索引清扫仅针对
-     * 超过阈值(1小时)的残留文件，不会误删并发flush正在写入的文件
+     * 清扫过期查询结果、刷新窗口外索引与孤儿索引(日志已删除、flush中断残留等)。<br/>
+     * 与refreshIndexes相互独立，可并行执行：窗口清扫与flush使用同一索引路径锁，孤儿文件仅清理超过1小时的残留
      */
     public void sweepFiles(FileParam param) {
         try {
             // 清扫过期/孤儿查询结果临时文件
             tempFileStore.sweep((logCollectConfig.resultRetainSec + 60L) * 1000L);
-            // 清扫孤儿索引文件；合并待补建队列，使其所在目录也被覆盖
+            // 窗口内文件与待补建文件共同构成保留集合，窗口外索引下次清扫即过期
             List<File> logFiles = new ArrayList<>(fileProvider.onGetFiles(param));
             for (File pending : pendingIndexFiles) {
                 if (pending.isFile() && !logFiles.contains(pending)) {
@@ -238,12 +237,13 @@ public class QueryResultService implements Closeable {
                 dirs.add(new File(logCollectConfig.indexSnapshotDir));
             }
             dirs.addAll(knownIndexDirs);
+            Set<File> retainedFiles = new HashSet<>(logFiles);
             for (File logFile : logFiles) {
                 dirs.add(DiskIndexStore.getIndexDir(logCollectConfig, logFile));
             }
             knownIndexDirs.addAll(dirs);
             for (File dir : dirs) {
-                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS);
+                DiskIndexStore.sweepIndexDir(dir, INDEX_SWEEP_STALE_MS, retainedFiles);
             }
         } catch (Exception ignored) {
             // 清扫失败不影响刷新主流程
