@@ -8,7 +8,11 @@ import com.soybeany.log.core.model.LogException;
 import com.soybeany.log.core.util.TimeUtils;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
+import java.nio.channels.FileChannel;
+import java.nio.channels.Channels;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -181,7 +185,9 @@ public class DayBasedRollingFileProvider implements FileProvider {
     }
 
     private Long readFirstTime(File file) throws IOException {
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), config.logCharset))) {
+        Charset charset = Charset.forName(config.logCharset);
+        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.READ);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(Channels.newInputStream(channel), charset))) {
             String line;
             while (null != (line = reader.readLine())) {
                 Long time = parseTime(line);
@@ -194,32 +200,52 @@ public class DayBasedRollingFileProvider implements FileProvider {
     }
 
     private Long readLastTime(File file) throws IOException {
-        long end = file.length();
+        Charset charset = Charset.forName(config.logCharset);
         int blockSize = 64 * 1024;
-        while (end > 0) {
-            long start = Math.max(0, end - blockSize);
-            int count = (int) (end - start);
-            byte[] bytes = new byte[count];
-            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-                raf.seek(start);
-                raf.readFully(bytes);
-                boolean fullFirstLine = start == 0 || bytes[0] == '\n' || bytes[0] == '\r';
-                if (!fullFirstLine) {
-                    raf.seek(start - 1);
-                    int previous = raf.read();
-                    fullFirstLine = previous == '\n' || previous == '\r';
+        int maxBlocks = 64;
+        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.READ)) {
+            long end = channel.size();
+            for (int block = 0; block < maxBlocks && end > 0; block++) {
+                long start = Math.max(0, end - blockSize);
+                int count = (int) (end - start);
+                byte[] bytes = new byte[count];
+                if (!readFully(channel, bytes, start)) {
+                    return null;
                 }
-                String[] lines = new String(bytes, Charset.forName(config.logCharset)).split("\\r\\n|\\n|\\r");
+                boolean fullFirstLine = 0 == start || isLineBreak(readByte(channel, start - 1));
+                String[] lines = new String(bytes, charset).split("\\r\\n|\\n|\\r");
                 for (int i = lines.length - 1; i >= (fullFirstLine ? 0 : 1); i--) {
                     Long time = parseTime(lines[i]);
                     if (null != time) {
                         return time;
                     }
                 }
+                end = start;
             }
-            end = start;
         }
         return null;
+    }
+
+    private static boolean readFully(FileChannel channel, byte[] bytes, long position) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        long total = 0;
+        while (buffer.hasRemaining()) {
+            int read = channel.read(buffer, position + total);
+            if (read < 0) {
+                break;
+            }
+            total += read;
+        }
+        return total == bytes.length;
+    }
+
+    private static int readByte(FileChannel channel, long position) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(1);
+        return channel.read(buffer, position) == 1 ? (buffer.get(0) & 0xFF) : -1;
+    }
+
+    private static boolean isLineBreak(int value) {
+        return '\n' == value || '\r' == value;
     }
 
     private Long parseTime(String line) {
