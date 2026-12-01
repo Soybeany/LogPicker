@@ -1,7 +1,6 @@
 package com.soybeany.log.collector.common.service;
 
 import com.soybeany.config.BDCipherUtils;
-import com.soybeany.log.collector.common.data.LogCollectConfig;
 import com.soybeany.log.collector.common.model.LogFileRef;
 import com.soybeany.log.core.model.LogException;
 
@@ -20,38 +19,29 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * ZIP日志的懒解压缓存，解压结果仅用于随机读取
+ * ZIP日志的懒解压缓存，解压结果仅用于随机读取。<br/>
+ * 部署约束为同一时间仅有一个服务实例使用临时目录，因此缓存目录由服务固定拥有。
  */
 public class ZipLogFileCache implements Closeable {
 
     private static final long SWEEP_INTERVAL_MS = 60 * 60 * 1000L;
-    private static final long ORPHAN_STALE_GRACE_MS = 60 * 60 * 1000L;
     private static final int LOCK_COUNT = 64;
 
     private final long staleMs;
-    private final File baseDir;
-    private final File instanceDir;
+    private final File cacheDir;
     private final ReentrantLock[] locks = new ReentrantLock[LOCK_COUNT];
     private final Thread shutdownHook;
     private volatile long lastSweepAt;
     private volatile boolean closed;
-
-    public ZipLogFileCache() {
-        this(new File(System.getProperty("java.io.tmpdir")), LogCollectConfig.DEFAULT_ZIP_CACHE_RETAIN_SEC * 1000L);
-    }
 
     public ZipLogFileCache(File tempDir, long staleMs) {
         if (staleMs <= 0) {
             throw new LogException("ZIP解压缓存保留时间必须大于0");
         }
         this.staleMs = staleMs;
-        this.baseDir = new File(tempDir, "logpicker-zip-cache");
-        if (!baseDir.isDirectory() && !baseDir.mkdirs() && !baseDir.isDirectory()) {
-            throw new LogException("无法创建ZIP日志缓存目录:" + baseDir.getAbsolutePath());
-        }
-        instanceDir = new File(baseDir, UUID.randomUUID().toString());
-        if (!instanceDir.mkdirs() && !instanceDir.isDirectory()) {
-            throw new LogException("无法创建ZIP日志缓存目录:" + instanceDir.getAbsolutePath());
+        this.cacheDir = new File(tempDir, "logpicker-zip-cache");
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs() && !cacheDir.isDirectory()) {
+            throw new LogException("无法创建ZIP日志缓存目录:" + cacheDir.getAbsolutePath());
         }
         for (int i = 0; i < locks.length; i++) {
             locks[i] = new ReentrantLock();
@@ -77,8 +67,8 @@ public class ZipLogFileCache implements Closeable {
                 fingerprint = fingerprint(sourceFile, entry);
             }
             String cacheName = md5(sourceFile.getAbsolutePath() + "\n" + entryInfo[0]) + ".log";
-            File dataFile = new File(instanceDir, cacheName);
-            File markerFile = new File(instanceDir, cacheName + ".meta");
+            File dataFile = new File(cacheDir, cacheName);
+            File markerFile = new File(cacheDir, cacheName + ".meta");
             if (dataFile.isFile() && fingerprint.equals(readMarker(markerFile))
                     && (Long.parseLong(entryInfo[1]) < 0 || dataFile.length() == Long.parseLong(entryInfo[1]))) {
                 touch(dataFile);
@@ -113,7 +103,7 @@ public class ZipLogFileCache implements Closeable {
     private void extract(File sourceFile, String entryName, String expectedFingerprint, File dataFile) throws IOException {
         long lengthBefore = sourceFile.length();
         long modifiedBefore = sourceFile.lastModified();
-        File tempFile = new File(instanceDir, dataFile.getName() + "." + UUID.randomUUID() + ".tmp");
+        File tempFile = new File(cacheDir, dataFile.getName() + "." + UUID.randomUUID() + ".tmp");
         try {
             try (ZipFile zip = new ZipFile(sourceFile)) {
                 ZipEntry entry = zip.getEntry(entryName);
@@ -189,45 +179,20 @@ public class ZipLogFileCache implements Closeable {
     }
 
     void sweepStale() {
-        long now = System.currentTimeMillis();
-        sweepOwnFiles(now);
-        sweepOrphanDirs(now);
+        sweepFiles(System.currentTimeMillis());
     }
 
-    private void sweepOwnFiles(long now) {
-        File[] files = instanceDir.listFiles();
-        if (null != files) {
-            for (File file : files) {
-                if (file.isFile() && now - file.lastModified() > staleMs) {
-                    deleteQuietly(file);
-                }
-            }
-        }
-    }
-
-    private void sweepOrphanDirs(long now) {
-        File[] candidates = baseDir.listFiles(File::isDirectory);
-        if (null == candidates) {
+    private void sweepFiles(long now) {
+        File[] files = cacheDir.listFiles();
+        if (null == files) {
             return;
         }
-        long deadline = now - Math.max(ORPHAN_STALE_GRACE_MS, staleMs + ORPHAN_STALE_GRACE_MS);
-        for (File candidate : candidates) {
-            if (!candidate.equals(instanceDir) && lastModifiedRecursively(candidate) < deadline) {
-                deleteQuietly(candidate);
+        long deadline = now - staleMs;
+        for (File file : files) {
+            if (file.isFile() && file.lastModified() < deadline) {
+                deleteQuietly(file);
             }
         }
-    }
-
-    private static long lastModifiedRecursively(File file) {
-        long lastModified = file.lastModified();
-        File[] children = file.listFiles();
-        if (null == children) {
-            return lastModified;
-        }
-        for (File child : children) {
-            lastModified = Math.max(lastModified, lastModifiedRecursively(child));
-        }
-        return lastModified;
     }
 
     private static String readMarker(File markerFile) {
@@ -264,8 +229,8 @@ public class ZipLogFileCache implements Closeable {
         }
     }
 
-    File getBaseDir() {
-        return baseDir;
+    File getCacheDir() {
+        return cacheDir;
     }
 
     private void ensureOpen() {
@@ -275,18 +240,7 @@ public class ZipLogFileCache implements Closeable {
     }
 
     private void deleteDirQuietly() {
-        deleteQuietly(instanceDir);
-        File[] dirs = baseDir.listFiles();
-        if (null != dirs) {
-            for (File dir : dirs) {
-                if (dir.isDirectory()) {
-                    File[] children = dir.listFiles();
-                    if (null != children && 0 == children.length) {
-                        deleteQuietly(dir);
-                    }
-                }
-            }
-        }
+        deleteQuietly(cacheDir);
     }
 
     private static void deleteQuietly(File file) {

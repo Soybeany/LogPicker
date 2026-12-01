@@ -44,11 +44,11 @@
 ZIP 不直接作为随机读取源。刷新或查询遇到 ZIP 时，`ZipLogFileCache` 自动完成懒解压：
 
 1. 选择与 ZIP 同名的日志 entry；没有同名 entry 时，仅接受包内唯一有效日志文件，否则报“无法确定查询目标”。
-2. 解压到 `java.io.tmpdir/logpicker-zip-cache/<实例UUID>/`；配置 `logTempDir` 后改为 `<logTempDir>/logpicker-zip-cache/<实例UUID>/`。输出文件名为“源 ZIP 绝对路径 + entry 名称”的 MD5，不使用 entry 路径，避免 Zip Slip。
+2. 解压到固定目录 `java.io.tmpdir/logpicker-zip-cache/`；配置 `logTempDir` 后改为 `<logTempDir>/logpicker-zip-cache/`。输出文件名为“源 ZIP 绝对路径 + entry 名称”的 MD5，不使用 entry 路径，避免 Zip Slip。本框架按同一临时目录同一时刻仅有一个服务实例使用来设计。
 3. 解压使用 CRC32 校验、临时文件原子替换，并按源 ZIP 路径分条加锁去重。
 4. 后续刷新、查询优先复用缓存。指纹由“源 ZIP 长度 + entry 大小 + entry CRC”组成，命中时同时校验 marker 与解压文件大小；仅 touch ZIP 不会导致索引失效。
 5. 缓存数据与 marker 每次命中都会刷新修改时间，连续使用可一直保留；超过 `zipCacheRetainSec`（默认 86400 秒，即 24 小时）未使用，在下一次缓存清扫时删除，清扫频率最多每小时一次。`sweepFiles` 不负责 ZIP 解压缓存清理。
-6. `QueryService.close()` 或 JVM 正常退出时删除当前实例的整个 ZIP 缓存目录；实例崩溃后，其他实例的缓存清扫会按“未使用时间 + 1 小时宽限”回收死亡实例遗留目录。
+6. `QueryService.close()` 或 JVM 正常退出时删除整个 ZIP 解压缓存目录；服务异常退出而未删除时，重启后的同一实例继续使用固定目录，并在下一次缓存清扫时删除超过 `zipCacheRetainSec` 未使用的文件。
 
 #### 4. 索引存放位置与身份
 
@@ -77,7 +77,7 @@ ZIP 不直接作为随机读取源。刷新或查询遇到 ZIP 时，`ZipLogFile
 
 索引删除与并发写入使用同一索引路径锁，删除前重新读取 `.meta`，避免误删已切换到新身份的文件组。最近查询宽限取 `min(resultRetainSec + 60秒, 1小时)`，在途查询通过引用租约保护，因此即使查询超过宽限期也不会中途删除其正在使用的索引。
 
-**查询结果临时文件与磁盘索引是两套独立机制**：查询结果位于 `<logTempDir>/logpicker-query/`，`resultRetainSec` 只控制页面结果和续页状态的有效期，实际文件清扫阈值为 `resultRetainSec + 60 秒`；访问续期会更新修改时间。索引目录不会因 `resultRetainSec` 到期而删除。
+**查询结果临时文件与磁盘索引是两套独立机制**：查询结果固定位于 `<logTempDir>/logpicker-query/`，不按实例 UUID 分区；`resultRetainSec` 只控制页面结果和续页状态的有效期，实际文件清扫阈值为 `resultRetainSec + 60 秒`；访问续期会更新修改时间。服务异常退出后，重启实例继续使用同一目录并清扫过期结果；正常关闭服务时删除整个固定目录。索引目录不会因 `resultRetainSec` 到期而删除。
 
 #### 6. 配置项
 

@@ -8,6 +8,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.util.Collections;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,9 +22,7 @@ class QueryIndexRetentionTest {
     void testActiveAndRecentQueriesRetainIndexesOutsideWindow() throws Exception {
         File logFile = new File(dir, "history.log");
         assertTrue(logFile.createNewFile());
-        LogCollectConfig config = new LogCollectConfig(
-                "^(?<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}) (?<level>INFO) (?<thread>\\S+) (?<uid>\\S+) \\{(?<pos>.+?)}-(?<content>.*)",
-                "^TAG-(?<key>.+?)-(?<value>.*)", "yyyy-MM-dd HH:mm:ss");
+        LogCollectConfig config = newConfig();
         FileProvider provider = param -> Collections.emptySet();
         try (QueryResultService service = new QueryResultService(config, provider, Collections.emptyList(), new RangeService(config))) {
             assertFalse(service.collectRetainedIndexFiles(Collections.emptyList()).contains(logFile));
@@ -50,10 +49,15 @@ class QueryIndexRetentionTest {
         }
     }
 
-    private QueryResultService newService(FileProvider provider) {
-        LogCollectConfig config = new LogCollectConfig(
+    private LogCollectConfig newConfig() {
+        return new LogCollectConfig(
                 "^(?<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}) (?<level>INFO) (?<thread>\\S+) (?<uid>\\S+) \\{(?<pos>.+?)}-(?<content>.*)",
-                "^TAG-(?<key>.+?)-(?<value>.*)", "yyyy-MM-dd HH:mm:ss");
+                "^TAG-(?<key>.+?)-(?<value>.*)", "yyyy-MM-dd HH:mm:ss")
+                .withLogTempDir(new File(dir, "service-temp-" + UUID.randomUUID()).getAbsolutePath());
+    }
+
+    private QueryResultService newService(FileProvider provider) {
+        LogCollectConfig config = newConfig();
         return new QueryResultService(config, provider, Collections.emptyList(), new RangeService(config));
     }
 

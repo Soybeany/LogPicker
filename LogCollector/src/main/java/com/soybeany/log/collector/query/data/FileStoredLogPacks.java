@@ -106,26 +106,13 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
     // ********************内部类********************
 
     /**
-     * 流式迭代器：打开一次文件流顺序读取，避免整页加载进内存；读完或异常时关闭流
+     * 流式迭代器：首次读取时才打开文件，顺序读取完成、异常或列表为空时不会残留文件句柄
      */
     private class StreamingIterator implements Iterator<LogPack>, Closeable {
 
-        private final RandomAccessFile raf;
+        private RandomAccessFile raf;
         private int index = 0;
         private boolean closed;
-
-        private StreamingIterator() {
-            RandomAccessFile openedFile = null;
-            try {
-                openedFile = new RandomAccessFile(file, "r");
-                QueryResultFiles.touch(file);
-                verifyHeader(openedFile);
-                this.raf = openedFile;
-            } catch (Exception e) {
-                FileStoredLogPacks.closeQuietly(openedFile);
-                throw new LogException("查询结果临时文件读取异常:" + e.getMessage());
-            }
-        }
 
         @Override
         public boolean hasNext() {
@@ -138,6 +125,7 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
                 throw new NoSuchElementException();
             }
             try {
+                ensureOpen();
                 LogPack pack = readRecord(raf);
                 index++;
                 if (!hasNext()) {
@@ -145,6 +133,7 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
                 }
                 return pack;
             } catch (LogException e) {
+                closeQuietly();
                 throw e;
             } catch (Exception e) {
                 closeQuietly();
@@ -159,6 +148,22 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
             }
             closed = true;
             FileStoredLogPacks.closeQuietly(raf);
+        }
+
+        private void ensureOpen() throws IOException {
+            if (null != raf) {
+                return;
+            }
+            RandomAccessFile openedFile = null;
+            try {
+                openedFile = new RandomAccessFile(file, "r");
+                QueryResultFiles.touch(file);
+                verifyHeader(openedFile);
+                raf = openedFile;
+            } catch (Exception e) {
+                FileStoredLogPacks.closeQuietly(openedFile);
+                throw new LogException("查询结果临时文件读取异常:" + e.getMessage());
+            }
         }
 
         private void closeQuietly() {

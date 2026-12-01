@@ -20,6 +20,7 @@ import java.time.LocalDate;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -63,7 +64,8 @@ class ZipLogQueryTest {
         });
         QueryResult[] first = new QueryResult[1];
         File[] firstData = new File[1];
-        service = newService(zip);
+        File serviceTempDir = new File(dir, "restart-service-temp");
+        service = newService(zip, serviceTempDir);
 
         String nextId = service.simpleQueryWithMultiValueParam(param(true, 1), result -> {
             first[0] = result;
@@ -90,13 +92,13 @@ class ZipLogQueryTest {
 
         service.close();
         assertFalse(firstData[0].exists(), "服务关闭后应清理解压缓存");
-        service = newService(zip);
+        service = newService(zip, serviceTempDir);
         QueryResult[] reloaded = new QueryResult[1];
         String restarted = service.simpleQueryWithMultiValueParam(param(false, 10), result -> {
             reloaded[0] = result;
             LogFileRef ref = result.context.logFileRefs.get(zip);
             assertNotNull(ref);
-            assertNotEquals(firstData[0], ref.dataFile, "新服务实例应重新解压到新临时路径");
+            assertEquals(firstData[0], ref.dataFile, "重启后的固定ZIP缓存路径应保持一致");
             assertTrue(ref.dataFile.isFile());
             return new DirectReadLogExporter().export(result);
         });
@@ -239,43 +241,46 @@ class ZipLogQueryTest {
                 "2026-11-25 12:00:03 INFO t u1 {c}-TAG-border_end-",
         });
         File tempDir = new File(dir, "configured-temp");
-        LogCollectConfig config = newConfig()
-                .withLogTempDir(tempDir.getAbsolutePath())
+        LogCollectConfig config = newConfig(tempDir)
                 .withZipCacheRetainSec(60);
         FileProvider provider = param -> Collections.singleton(zip);
         service = LogCollector.query(config).build(provider);
 
         String content = service.simpleQueryWithMultiValueParam(param(true, 10), result -> {
             File dataFile = result.context.logFileRefs.get(zip).dataFile;
-            assertTrue(dataFile.toPath().startsWith(tempDir.toPath().resolve("logpicker-zip-cache")));
+            assertEquals(new File(tempDir, "logpicker-zip-cache"), dataFile.getParentFile());
             return new DirectReadLogExporter().export(result);
         });
 
         assertTrue(content.contains("configured-temp"));
         File queryDir = new File(tempDir, "logpicker-query");
-        File[] queryInstances = queryDir.listFiles();
-        assertNotNull(queryInstances);
-        assertEquals(1, queryInstances.length);
-        File[] pages = queryInstances[0].listFiles(file -> file.getName().endsWith(".page"));
+        File[] pages = queryDir.listFiles(file -> file.getName().endsWith(".page"));
         assertNotNull(pages);
         assertEquals(1, pages.length);
 
         service.close();
-        assertFalse(queryInstances[0].exists(), "关闭服务后应删除查询结果实例目录");
-        File[] zipInstances = new File(tempDir, "logpicker-zip-cache").listFiles();
-        assertNotNull(zipInstances);
-        assertEquals(0, zipInstances.length, "关闭服务后应清空ZIP解压目录");
+        assertFalse(queryDir.exists(), "关闭服务后应删除固定查询临时目录");
+        assertFalse(new File(tempDir, "logpicker-zip-cache").exists(), "关闭服务后应删除ZIP解压目录");
     }
 
     private QueryService newService(File zip) {
-        LogCollectConfig config = newConfig();
         FileProvider provider = param -> Collections.singleton(zip);
-        return LogCollector.query(config).build(provider);
+        return LogCollector.query(newConfig()).build(provider);
+    }
+
+    private QueryService newService(File zip, File tempDir) {
+        FileProvider provider = param -> Collections.singleton(zip);
+        return LogCollector.query(newConfig(tempDir)).build(provider);
     }
 
     private LogCollectConfig newConfig() {
+        return newConfig(new File(dir, "service-temp-" + UUID.randomUUID()));
+    }
+
+    private LogCollectConfig newConfig(File tempDir) {
         return new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8");
+                .withLogCharset("UTF-8")
+                .withLogTempDir(tempDir.getAbsolutePath());
     }
 
     private File[] indexMetas(File indexDir) {

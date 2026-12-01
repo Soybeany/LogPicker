@@ -281,8 +281,7 @@ class QueryServicePendingIndexTest {
                 "2026-11-11 16:00:02 INFO t1 u2 {c}-second",
                 "2026-11-11 16:00:03 INFO t1 u3 {c}-third",
         });
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8")
+        LogCollectConfig config = newConfig()
                 .withDefaultMaxResultCount(1);
         service = newService(Arrays.asList(good), config);
         Map<String, String[]> param = new HashMap<>();
@@ -392,9 +391,7 @@ class QueryServicePendingIndexTest {
                 "2026-11-11 16:00:05 INFO t1 u2 {c}-second",
                 "2026-11-11 16:00:06 INFO t1 u2 {c}-TAG-border_end-",
         });
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8")
-                .withResultRetainSec(0);
+        LogCollectConfig config = newConfig().withResultRetainSec(0);
         service = newService(Arrays.asList(good), config);
         Map<String, String[]> param = new HashMap<>();
         param.put("fromTime", new String[]{"2026-11-11 16:00:00"});
@@ -425,8 +422,7 @@ class QueryServicePendingIndexTest {
                 "2026-11-27 23:59:59 INFO t1 u27 {c}-TAG-border_end-",
         };
         File history = newLogFile("app.log.2026-11-25.log", lines);
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8");
+        LogCollectConfig config = newConfig();
         FileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
                 "app.log", "app.log.<?yyyy-MM-dd?>.log", config);
         service = LogCollector.query(config).build(provider);
@@ -451,7 +447,7 @@ class QueryServicePendingIndexTest {
         newLogFile("app.log.2026-11-25.log", new String[]{
                 "2026-11-25 16:00:01 INFO t1 u25 {c}-existing",
         });
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT).withLogCharset("UTF-8");
+        LogCollectConfig config = newConfig();
         FileProvider provider = new DayBasedRollingFileProvider(dir.getAbsolutePath(),
                 "app.log", "app.log.<?yyyy-MM-dd?>.log", config);
         service = LogCollector.query(config).build(provider);
@@ -468,9 +464,14 @@ class QueryServicePendingIndexTest {
 
     // ********************内部工具********************
 
+    private LogCollectConfig newConfig() {
+        return new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
+                .withLogCharset("UTF-8")
+                .withLogTempDir(new File(dir, "service-temp-" + java.util.UUID.randomUUID()).getAbsolutePath());
+    }
+
     private QueryService newService(Iterable<File> files) {
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT)
-                .withLogCharset("UTF-8");
+        LogCollectConfig config = newConfig();
         return newService(files, config);
     }
 
@@ -498,7 +499,7 @@ class QueryServicePendingIndexTest {
     }
 
     private File metaOf(File logFile) {
-        LogCollectConfig config = new LogCollectConfig(LINE_REGEX, TAG_REGEX, TIME_FORMAT).withLogCharset("UTF-8");
+        LogCollectConfig config = newConfig();
         return new File(DiskIndexStore.getIndexDir(config, logFile), DiskIndexStore.getIndexBaseName(config, logFile) + ".meta");
     }
 

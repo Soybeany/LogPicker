@@ -37,7 +37,7 @@ config:
   max-lines-per-result-with-no-uid: 20
   # 查询结果保留的时间(滑动续期：每次续查会重新计时)，分页间隔超过该值会提示resultId过期
   result-retain-sec: 120
-  # 查询结果与ZIP解压缓存的临时根目录，留空使用java.io.tmpdir；服务关闭时清理当前实例内容
+  # 查询结果与ZIP解压缓存的临时根目录，留空使用java.io.tmpdir；按同一时刻仅一个服务实例使用
   log-temp-dir:
   # ZIP解压缓存停止使用后的保留秒数，默认86400(24小时)，必须大于0
   zip-cache-retain-sec: 86400

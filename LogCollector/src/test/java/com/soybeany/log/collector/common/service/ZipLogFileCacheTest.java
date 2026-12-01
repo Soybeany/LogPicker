@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ZipLogFileCacheTest {
 
+    private static final long RETAIN_MS = LogCollectConfig.DEFAULT_ZIP_CACHE_RETAIN_SEC * 1000L;
     private static final String LINE_REGEX = "^(?<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}) (?<level>INFO) (?<thread>\\S+) (?<uid>\\S+) \\{(?<pos>.+?)}-(?<content>.*)";
     private static final String TIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
     private static final String LOG_LINE = "2026-11-25 12:00:00 INFO t u1 {c}-zip-content\r\n";
@@ -41,7 +42,7 @@ class ZipLogFileCacheTest {
         File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
         File escaped = new File(dir.getParentFile(), "escaped.log");
         assertFalse(escaped.exists());
-        ZipLogFileCache cache = new ZipLogFileCache();
+        ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS);
         File dataFile;
         try {
             LogFileRef first = cache.resolve(zip);
@@ -61,7 +62,7 @@ class ZipLogFileCacheTest {
     @Test
     void testChangedZipInvalidatesCache() throws Exception {
         File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
-        ZipLogFileCache cache = new ZipLogFileCache();
+        ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS);
         try {
             LogFileRef first = cache.resolve(zip);
             long modified = zip.lastModified();
@@ -81,7 +82,7 @@ class ZipLogFileCacheTest {
     void testZipSlipEntryCannotEscapeCache() throws Exception {
         File zip = writeZip("history.zip", new String[]{"../../escaped.log"}, new String[]{LOG_LINE});
         File escaped = new File(dir.getParentFile(), "escaped.log");
-        ZipLogFileCache cache = new ZipLogFileCache();
+        ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS);
         try {
             LogFileRef ref = cache.resolve(zip);
             assertEquals("../../escaped.log", ref.entryName);
@@ -95,7 +96,7 @@ class ZipLogFileCacheTest {
     @Test
     void testMultipleEntriesWithoutMatchingNameAreRejected() throws Exception {
         File zip = writeZip("history.zip", new String[]{"one.log", "two.log"}, new String[]{LOG_LINE, LOG_LINE});
-        ZipLogFileCache cache = new ZipLogFileCache();
+        ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS);
         try {
             LogException error = assertThrows(LogException.class, () -> cache.resolve(zip));
             assertTrue(error.getMessage().contains("多个文件"));
@@ -107,7 +108,7 @@ class ZipLogFileCacheTest {
     @Test
     void testConcurrentResolveExtractsOnlyOnce() throws Exception {
         File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
-        ZipLogFileCache cache = new ZipLogFileCache();
+        ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS);
         ExecutorService executor = Executors.newFixedThreadPool(8);
         try {
             CountDownLatch start = new CountDownLatch(1);
@@ -136,7 +137,7 @@ class ZipLogFileCacheTest {
         LogCollectConfig config = new LogCollectConfig(LINE_REGEX, "^TAG-(?<key>.+?)-(?<value>.*)", TIME_FORMAT)
                 .withLogCharset("UTF-8");
         File firstData;
-        try (ZipLogFileCache cache = new ZipLogFileCache()) {
+        try (ZipLogFileCache cache = new ZipLogFileCache(new File(dir, "cache-a"), RETAIN_MS)) {
             LogFileRef ref = cache.resolve(zip);
             firstData = ref.dataFile;
             LogIndexService indexService = new LogIndexService(config, new RangeService(config));
@@ -146,10 +147,10 @@ class ZipLogFileCacheTest {
         }
 
         File secondData;
-        try (ZipLogFileCache cache = new ZipLogFileCache()) {
+        try (ZipLogFileCache cache = new ZipLogFileCache(new File(dir, "cache-b"), RETAIN_MS)) {
             LogFileRef ref = cache.resolve(zip);
             secondData = ref.dataFile;
-            assertNotEquals(firstData, secondData, "新缓存实例应使用不同临时路径");
+            assertNotEquals(firstData, secondData, "不同临时目录应产生不同解压路径");
             LogIndexes restored = LogIndexes.restore(config, ref.dataFile, ref.sourceFile,
                     ref.entryName, ref.fingerprint);
             assertNotNull(restored, "临时路径变化后仍应恢复同一份磁盘索引");
@@ -166,7 +167,7 @@ class ZipLogFileCacheTest {
         File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
         LogCollectConfig config = new LogCollectConfig(LINE_REGEX, "^TAG-(?<key>.+?)-(?<value>.*)", TIME_FORMAT)
                 .withLogCharset("UTF-8");
-        try (ZipLogFileCache cache = new ZipLogFileCache()) {
+        try (ZipLogFileCache cache = new ZipLogFileCache(dir, RETAIN_MS)) {
             LogFileRef first = cache.resolve(zip);
             LogIndexService indexService = new LogIndexService(config, new RangeService(config));
             indexService.updateAndGetIndexes(msg -> { }, first.dataFile, first.sourceFile,
@@ -193,7 +194,7 @@ class ZipLogFileCacheTest {
         try (ZipLogFileCache cache = new ZipLogFileCache(tempDir, 60_000L)) {
             LogFileRef ref = cache.resolve(zip);
             dataFile = ref.dataFile;
-            assertTrue(dataFile.toPath().startsWith(tempDir.toPath().resolve("logpicker-zip-cache")));
+            assertTrue(dataFile.getParentFile().equals(new File(tempDir, "logpicker-zip-cache")));
             File marker = new File(dataFile.getParentFile(), dataFile.getName() + ".meta");
             assertTrue(dataFile.setLastModified(System.currentTimeMillis() - 120_000L));
             assertTrue(marker.setLastModified(System.currentTimeMillis() - 120_000L));
@@ -209,33 +210,16 @@ class ZipLogFileCacheTest {
     }
 
     @Test
-    void testDeadInstanceCacheDirectoryIsSwept() throws Exception {
-        File tempDir = new File(dir, "shared-temp");
+    void testFixedDirectorySurvivesForNextInstance() throws Exception {
+        File tempDir = new File(dir, "survive-temp");
         File zip = writeZip("history.zip", new String[]{"payload.log"}, new String[]{LOG_LINE});
-        try (ZipLogFileCache cache = new ZipLogFileCache(tempDir, 60_000L)) {
-            File baseDir = new File(tempDir, "logpicker-zip-cache");
-            File deadDir = new File(baseDir, "dead-instance");
-            File deadFile = new File(deadDir, "old.log");
-            assertTrue(deadDir.mkdirs());
-            assertTrue(deadFile.createNewFile());
-            long old = System.currentTimeMillis() - 2 * 3_600_000L;
-            assertTrue(deadFile.setLastModified(old));
-            assertTrue(deadDir.setLastModified(old));
-            File aliveDir = new File(baseDir, "alive-instance");
-            File aliveFile = new File(aliveDir, "old.log");
-            File aliveFresh = new File(aliveDir, "fresh.log");
-            assertTrue(aliveDir.mkdirs());
-            assertTrue(aliveFile.createNewFile());
-            assertTrue(aliveFile.setLastModified(old));
-            assertTrue(aliveDir.setLastModified(old));
-            assertTrue(aliveFresh.createNewFile());
-            cache.resolve(zip);
+        ZipLogFileCache crashed = new ZipLogFileCache(tempDir, RETAIN_MS);
+        LogFileRef first = crashed.resolve(zip);
 
-            cache.sweepStale();
-
-            assertFalse(deadDir.exists(), "死亡实例的ZIP解压缓存目录应被其他实例回收");
-            assertTrue(aliveDir.exists(), "仍有新鲜文件的实例目录不应误删");
-            assertTrue(cache.getBaseDir().isDirectory());
+        try (ZipLogFileCache next = new ZipLogFileCache(tempDir, RETAIN_MS)) {
+            LogFileRef reused = next.resolve(zip);
+            assertEquals(first.dataFile, reused.dataFile, "异常重启后应继续使用固定ZIP缓存路径");
+            assertEquals(LOG_LINE, new String(Files.readAllBytes(reused.dataFile.toPath()), StandardCharsets.UTF_8));
         }
     }
 

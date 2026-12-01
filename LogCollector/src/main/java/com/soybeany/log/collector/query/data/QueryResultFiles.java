@@ -81,7 +81,17 @@ public class QueryResultFiles {
      */
     static ObjectInputStream newInputStream(File file) throws IOException {
         touch(file);
-        return new ObjectInputStream(new BufferedInputStream(new FileInputStream(file)));
+        FileInputStream input = new FileInputStream(file);
+        try {
+            return new ObjectInputStream(new BufferedInputStream(input));
+        } catch (IOException | RuntimeException e) {
+            try {
+                input.close();
+            } catch (IOException closeError) {
+                e.addSuppressed(closeError);
+            }
+            throw e;
+        }
     }
 
     // ********************内部方法********************

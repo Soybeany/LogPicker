@@ -229,7 +229,7 @@ public class QueryResultService implements Closeable {
 
     /**
      * 提交异步清扫任务(带节流)：60秒内只提交一次，并发的其余请求直接跳过。<br/>
-     * 清扫内容：过期的结果临时文件与死亡实例的孤儿目录
+     * 清扫内容：固定目录内超过保留期限的查询结果、分页状态文件
      */
     private void submitSweepQuietly() {
         long now = System.currentTimeMillis();
@@ -399,7 +399,7 @@ public class QueryResultService implements Closeable {
     }
 
     private QueryResult getNewResult(Map<String, String[]> param) {
-        // 异步清扫过期结果临时文件与孤儿实例目录，不拖慢本次请求
+        // 异步清扫固定目录内过期的查询结果文件，不拖慢本次请求
         submitSweepQuietly();
         QueryParam queryParam = new QueryParam(logCollectConfig, param);
         QueryContext context = new QueryContext(queryParam);
