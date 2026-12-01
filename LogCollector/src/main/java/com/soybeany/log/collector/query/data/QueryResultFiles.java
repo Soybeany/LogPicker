@@ -5,12 +5,17 @@ import com.soybeany.log.core.model.LogPack;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.util.List;
 
 /**
@@ -18,19 +23,33 @@ import java.util.List;
  */
 public class QueryResultFiles {
 
+    static final int PACKS_MAGIC = 0x4C504B32;
+
     private QueryResultFiles() {
     }
 
     /**
-     * 写入页面结果列表，格式：记录数 + LogPack序列化记录
+     * 写入页面结果列表：记录区支持顺序读取，尾部偏移表支持按记录随机读取
      */
     public static void writePacks(File file, List<LogPack> packs) {
         File temp = QueryTempFileStore.tempOf(file);
-        try (ObjectOutputStream out = newObjectOutputStream(temp)) {
+        long[] offsets = new long[packs.size()];
+        try (CountingOutputStream counter = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(temp)));
+             DataOutputStream out = new DataOutputStream(counter)) {
+            out.writeInt(PACKS_MAGIC);
             out.writeInt(packs.size());
-            for (LogPack pack : packs) {
-                out.writeObject(pack);
+            for (int i = 0; i < packs.size(); i++) {
+                offsets[i] = counter.getWritten();
+                byte[] packed = pack(packs.get(i));
+                out.writeInt(packed.length);
+                out.write(packed);
             }
+            long tableStart = counter.getWritten();
+            for (long offset : offsets) {
+                out.writeLong(offset);
+            }
+            out.writeLong(tableStart);
+            out.writeInt(PACKS_MAGIC);
         } catch (IOException e) {
             throw new LogException("查询结果写入临时文件异常:" + e.getMessage());
         }
@@ -89,12 +108,54 @@ public class QueryResultFiles {
         return new ObjectOutputStream(new BufferedOutputStream(new FileOutputStream(file)));
     }
 
+    static byte[] pack(LogPack logPack) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(logPack);
+        }
+        return bytes.toByteArray();
+    }
+
+    static LogPack unpack(byte[] packed) {
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(packed))) {
+            return (LogPack) in.readObject();
+        } catch (Exception e) {
+            throw new LogException("查询结果临时文件记录解析异常:" + e.getMessage());
+        }
+    }
+
     private static void moveToTarget(File temp, File target) {
         try {
             QueryTempFileStore.moveAtomically(temp, target);
         } catch (IOException e) {
             throw new LogException("查询结果临时文件替换异常:" + e.getMessage());
         }
+    }
+
+    private static class CountingOutputStream extends FilterOutputStream {
+
+        private long written;
+
+        private CountingOutputStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            written++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+            written += len;
+        }
+
+        private long getWritten() {
+            return written;
+        }
+
     }
 
 }

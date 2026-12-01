@@ -88,6 +88,18 @@ class QueryResultTempFileTest {
     }
 
     @Test
+    void testRandomAccessUsesRecordOffsets() throws IOException {
+        List<LogPack> packs = newPacks(50, 5);
+        File file = store.getFile("indexed.packs");
+        QueryResultFiles.writePacks(file, packs);
+        FileStoredLogPacks stored = new FileStoredLogPacks(file, packs.size());
+
+        assertEquals(packs.get(49).uid, stored.get(49).uid);
+        assertEquals(packs.get(0).uid, stored.get(0).uid);
+        assertEquals(packs.get(25).logLines.get(4).content, stored.get(25).logLines.get(4).content);
+    }
+
+    @Test
     void testCarryOverStateRoundTrip() {
         List<LogPack> unused = new LinkedList<>(newPacks(2, 3));
         Map<String, LogPack> uidTempMap = new HashMap<>();

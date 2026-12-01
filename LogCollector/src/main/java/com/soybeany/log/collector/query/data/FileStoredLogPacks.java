@@ -7,18 +7,20 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
+import java.io.RandomAccessFile;
 import java.util.AbstractList;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 
 /**
- * 以临时文件承载的查询结果列表：序列化后内存不驻留，导出时按需流式反序列化。<br/>
- * 不可变列表，仅支持遍历与只读操作，迭代期间每次next只解码一条记录
+ * 以临时文件承载的查询结果列表：顺序导出流式读取，随机访问通过尾部偏移表直接定位记录。<br/>
+ * 不可变列表，仅支持遍历与只读操作
  */
 public class FileStoredLogPacks extends AbstractList<LogPack> {
 
     private final File file;
     private final int count;
+    private volatile long[] offsets;
 
     public FileStoredLogPacks(File file, int count) {
         this.file = file;
@@ -28,12 +30,13 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
     @Override
     public LogPack get(int index) {
         checkIndex(index);
-        try (ObjectInputStream in = QueryResultFiles.newInputStream(file)) {
-            in.readInt(); // 头部记录数
-            for (int i = 0; i < index; i++) {
-                in.readObject();
-            }
-            return (LogPack) in.readObject();
+        long offset = getOffsets()[index];
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            QueryResultFiles.touch(file);
+            raf.seek(offset);
+            return readRecord(raf);
+        } catch (LogException e) {
+            throw e;
         } catch (Exception e) {
             throw new LogException("查询结果临时文件读取异常:" + e.getMessage());
         }
@@ -49,6 +52,51 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
         return new StreamingIterator();
     }
 
+    private long[] getOffsets() {
+        long[] current = offsets;
+        if (null != current) {
+            return current;
+        }
+        long[] loaded = loadOffsets();
+        offsets = loaded;
+        return loaded;
+    }
+
+    private long[] loadOffsets() {
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            QueryResultFiles.touch(file);
+            verifyHeader(raf);
+            raf.seek(raf.length() - 12);
+            long tableStart = raf.readLong();
+            if (raf.readInt() != QueryResultFiles.PACKS_MAGIC) {
+                throw new LogException("查询结果临时文件尾部校验失败");
+            }
+            raf.seek(tableStart);
+            long[] loaded = new long[count];
+            for (int i = 0; i < count; i++) {
+                loaded[i] = raf.readLong();
+            }
+            return loaded;
+        } catch (LogException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new LogException("查询结果临时文件索引读取异常:" + e.getMessage());
+        }
+    }
+
+    private void verifyHeader(RandomAccessFile raf) throws IOException {
+        if (raf.length() < 20 || raf.readInt() != QueryResultFiles.PACKS_MAGIC || raf.readInt() != count) {
+            throw new LogException("查询结果临时文件格式或记录数不匹配");
+        }
+    }
+
+    private static LogPack readRecord(RandomAccessFile raf) throws IOException {
+        int length = raf.readInt();
+        byte[] packed = new byte[length];
+        raf.readFully(packed);
+        return QueryResultFiles.unpack(packed);
+    }
+
     private void checkIndex(int index) {
         if (index < 0 || index >= count) {
             throw new IndexOutOfBoundsException("index:" + index + ", size:" + count);
@@ -62,15 +110,19 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
      */
     private class StreamingIterator implements Iterator<LogPack>, Closeable {
 
-        private final ObjectInputStream in;
+        private final RandomAccessFile raf;
         private int index = 0;
         private boolean closed;
 
         private StreamingIterator() {
+            RandomAccessFile openedFile = null;
             try {
-                this.in = QueryResultFiles.newInputStream(file);
-                in.readInt(); // 头部记录数
-            } catch (IOException e) {
+                openedFile = new RandomAccessFile(file, "r");
+                QueryResultFiles.touch(file);
+                verifyHeader(openedFile);
+                this.raf = openedFile;
+            } catch (Exception e) {
+                FileStoredLogPacks.closeQuietly(openedFile);
                 throw new LogException("查询结果临时文件读取异常:" + e.getMessage());
             }
         }
@@ -86,7 +138,7 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
                 throw new NoSuchElementException();
             }
             try {
-                LogPack pack = (LogPack) in.readObject();
+                LogPack pack = readRecord(raf);
                 index++;
                 if (!hasNext()) {
                     closeQuietly();
@@ -106,11 +158,7 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
                 return;
             }
             closed = true;
-            try {
-                in.close();
-            } catch (IOException ignored) {
-                // 关闭失败可忽略
-            }
+            FileStoredLogPacks.closeQuietly(raf);
         }
 
         private void closeQuietly() {
@@ -121,6 +169,17 @@ public class FileStoredLogPacks extends AbstractList<LogPack> {
             }
         }
 
+    }
+
+    private static void closeQuietly(RandomAccessFile raf) {
+        if (null == raf) {
+            return;
+        }
+        try {
+            raf.close();
+        } catch (IOException ignored) {
+            // 关闭失败可忽略
+        }
     }
 
 }
