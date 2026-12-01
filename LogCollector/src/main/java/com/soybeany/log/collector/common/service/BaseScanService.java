@@ -13,12 +13,20 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * @author Soybeany
  * @date 2022/4/22
  */
 public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHandler<Unit> {
+
+    /**
+     * 按实际源文件共享扫描锁，保证定时刷新与syncScan查询不会并发扫描同一文件。
+     * 锁仅在扫描期间存在，结束后立即从表中移除，避免静态表持续增长。
+     */
+    private static final ConcurrentHashMap<String, ScanLockEntry> SCAN_LOCKS = new ConcurrentHashMap<>();
 
     protected final LogCollectConfig logCollectConfig;
 
@@ -36,6 +44,16 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
 
     protected Unit updateAndGetUnit(String unitDesc, MsgRecorder recorder, File file, File sourceFile,
                                     String entryName, String sourceFingerprint) throws IOException {
+        ScanLockHandle scanLock = acquireScanLock(file, entryName);
+        try {
+            return updateAndGetUnitLocked(unitDesc, recorder, file, sourceFile, entryName, sourceFingerprint);
+        } finally {
+            scanLock.release();
+        }
+    }
+
+    private Unit updateAndGetUnitLocked(String unitDesc, MsgRecorder recorder, File file, File sourceFile,
+                                        String entryName, String sourceFingerprint) throws IOException {
         File displayFile = null != sourceFile ? sourceFile : file;
         // 得到索引
         Unit unit = getUnit(unitDesc, recorder, file, sourceFile, entryName, sourceFingerprint);
@@ -142,6 +160,40 @@ public abstract class BaseScanService<Unit extends BaseUnit> implements IUnitHan
     protected Unit onGetNewUnit(LogCollectConfig config, File file, File sourceFile, String entryName,
                                 String sourceFingerprint) {
         return onGetNewUnit(config, file);
+    }
+
+    // ********************扫描互斥********************
+
+    private interface ScanLockHandle {
+        void release();
+    }
+
+    private static ScanLockHandle acquireScanLock(File file, String entryName) throws IOException {
+        String key = buildScanKey(file, entryName);
+        ScanLockEntry entry = SCAN_LOCKS.compute(key, (k, current) -> {
+            if (null == current) {
+                current = new ScanLockEntry();
+            }
+            current.holders++;
+            return current;
+        });
+        entry.lock.lock();
+        return () -> releaseScanLock(key, entry);
+    }
+
+    private static void releaseScanLock(String key, ScanLockEntry entry) {
+        entry.lock.unlock();
+        SCAN_LOCKS.computeIfPresent(key, (k, current) -> current == entry && 0 == --current.holders ? null : current);
+    }
+
+    private static String buildScanKey(File file, String entryName) throws IOException {
+        String key = file.getCanonicalPath();
+        return null == entryName ? key : key + "\n" + entryName;
+    }
+
+    private static final class ScanLockEntry {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int holders;
     }
 
 }
