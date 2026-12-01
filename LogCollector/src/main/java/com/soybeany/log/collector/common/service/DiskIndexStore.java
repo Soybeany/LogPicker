@@ -21,10 +21,10 @@ import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 
 /**
- * 磁盘索引存储(类LSM)：<br/>
- * - 三类索引(时间/uid/标签)持久化为有序文件，查询时通过二分查找/前缀扫描按需读取少量数据，内存中不保留索引；<br/>
- * - 扫描产生的增量仅暂存于内存，flush时流式归并进磁盘文件后立即释放；<br/>
- * - 通过meta文件做代际(generation)原子切换，保证读写并发时的数据一致性。
+ * 磁盘索引存储(不可变段)：<br/>
+ * - 三类索引(时间/uid/标签)分别持久化为段文件，查询时按需合并，内存中不保留索引；<br/>
+ * - 每次flush仅追加当前增量形成的新段，历史段不重写；段数达到阈值后再归并，控制读放大；<br/>
+ * - meta原子登记当前有效段集合，保证并发读写只访问完整提交的索引。
  *
  * @author Soybeany
  * @date 2026/11/11
@@ -39,6 +39,7 @@ public class DiskIndexStore {
     private static final String UID_OFF_SUFFIX = ".uidoff.g";
     private static final String TAG_SUFFIX = ".tag.g";
     private static final String TAG_OFF_SUFFIX = ".tagoff.g";
+    private static final int MAX_SEGMENTS = 8;
     private static final DateTimeFormatter INDEX_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final int DATE_PREFIX_LEN = 11;
     /**
@@ -134,7 +135,7 @@ public class DiskIndexStore {
         } catch (Exception ignored) {
             // 校验过程异常视为失效
         }
-        deleteStoreFiles(base, meta.gen);
+        deleteMetaFiles(base, meta);
         deleteQuietly(metaFile);
         deleteOtherIndexesForPath(sourceFile, entryName, base);
         return null;
@@ -159,7 +160,7 @@ public class DiskIndexStore {
                     || !Objects.equals(meta.entryName, entryName)) {
                 continue;
             }
-            deleteStoreFiles(oldBase, meta.gen);
+            deleteMetaFiles(oldBase, meta);
             deleteQuietly(metaFile);
         }
     }
@@ -189,7 +190,8 @@ public class DiskIndexStore {
             }
             for (File metaFile : metas) {
                 Meta meta = loadMetaQuietly(metaFile);
-                if (null == meta || null == meta.logFilePath || null != meta.entryName || meta.gen < 1 || meta.scannedBytes != logFile.length()
+                if (null == meta || null == meta.logFilePath || null != meta.entryName || meta.gen < 1
+                        || null == meta.segments || meta.segments.isEmpty() || meta.scannedBytes != logFile.length()
                         || !configMd5.equals(meta.configMd5) || !firstLineText.equals(meta.firstLineText)) {
                     continue;
                 }
@@ -300,25 +302,40 @@ public class DiskIndexStore {
     }
 
     private void doFlush(long scannedBytes, String firstLineText, Map<String, LogPack> uidTempMap) throws IOException {
-        // flush前从磁盘重同步meta代际，避免持有旧meta的实例写出重复的代际文件
+        // flush前从磁盘重同步meta，避免多个store实例基于旧段列表追加
         Meta diskMeta = loadMetaQuietly();
         if (null != diskMeta && (null == meta || diskMeta.gen > meta.gen)) {
             this.meta = diskMeta;
         }
+        Meta oldMeta = this.meta;
         // 确保索引目录存在
         File parentDir = new File(baseFile).getParentFile();
         if (null != parentDir && !parentDir.isDirectory() && !parentDir.mkdirs()) {
             throw new IOException("索引目录创建失败:" + parentDir.getAbsolutePath());
         }
-        int newGen = (null == meta ? 0 : meta.gen) + 1;
-        int newTimeCount = flushTime(newGen);
-        int newUidCount = flushUid(newGen);
-        int newTagCount = flushTag(newGen);
+        int currentGen = currentGen(oldMeta);
+        List<Segment> segments = copySegments(oldMeta);
+        boolean compactedOld = false;
+        if (segments.size() >= MAX_SEGMENTS) {
+            int compactGen = currentGen + 1;
+            Segment compactedSegment = compactSegments(segments, compactGen);
+            segments = new ArrayList<>();
+            segments.add(compactedSegment);
+            currentGen = compactGen;
+            compactedOld = true;
+        }
+        int nextGen = currentGen + 1;
+        Segment newSegment = writeSegment(nextGen);
+        if (!hasSegmentRecords(newSegment)) {
+            deleteStoreFiles(baseFile, nextGen);
+            newSegment = null;
+        } else {
+            segments.add(newSegment);
+            currentGen = nextGen;
+        }
         Meta newMeta = new Meta();
-        newMeta.gen = newGen;
-        newMeta.timeCount = newTimeCount;
-        newMeta.uidCount = newUidCount;
-        newMeta.tagCount = newTagCount;
+        newMeta.gen = currentGen;
+        newMeta.segments = segments;
         newMeta.scannedBytes = scannedBytes;
         newMeta.configMd5 = calcConfigMd5();
         newMeta.firstLineText = firstLineText;
@@ -332,22 +349,78 @@ public class DiskIndexStore {
         timeDelta.clear();
         uidDelta.clear();
         tagDelta.clear();
-        // 旧代文件清理(尽力而为，可能有并发读仍在使用)
-        deleteStoreFiles(baseFile, newGen - 1);
+        if (compactedOld) {
+            deleteOldSegments(oldMeta, newMeta);
+        }
+    }
+
+    private static List<Segment> copySegments(Meta meta) {
+        if (null == meta || null == meta.segments) {
+            return new ArrayList<>();
+        }
+        List<Segment> result = new ArrayList<>(meta.segments.size() + 1);
+        for (Segment segment : meta.segments) {
+            if (null != segment && hasSegmentRecords(segment)) {
+                Segment copy = new Segment();
+                copy.gen = segment.gen;
+                copy.timeCount = segment.timeCount;
+                copy.uidCount = segment.uidCount;
+                copy.tagCount = segment.tagCount;
+                result.add(copy);
+            }
+        }
+        return result;
+    }
+
+    private static boolean hasSegmentRecords(Segment segment) {
+        return null != segment && (segment.timeCount > 0 || segment.uidCount > 0 || segment.tagCount > 0);
+    }
+
+    private static int currentGen(Meta meta) {
+        if (null == meta) {
+            return 0;
+        }
+        int result = meta.gen;
+        if (null != meta.segments) {
+            for (Segment segment : meta.segments) {
+                if (null != segment) {
+                    result = Math.max(result, segment.gen);
+                }
+            }
+        }
+        return result;
+    }
+
+    private void deleteOldSegments(Meta oldMeta, Meta newMeta) {
+        if (null == oldMeta || null == oldMeta.segments || null == newMeta.segments) {
+            return;
+        }
+        Set<Integer> retained = new HashSet<>();
+        for (Segment segment : newMeta.segments) {
+            retained.add(segment.gen);
+        }
+        for (Segment segment : oldMeta.segments) {
+            if (!retained.contains(segment.gen)) {
+                deleteStoreFiles(baseFile, segment.gen);
+            }
+        }
     }
 
     // ********************查询读取(纯磁盘，需持有unit锁)********************
 
     public long getScannedBytes() {
+        resyncMeta();
         return null != meta ? meta.scannedBytes : 0;
     }
 
     public Map<String, LogPack> getUidTempMap() {
+        resyncMeta();
         return null != meta ? meta.uidTempMap : Collections.emptyMap();
     }
 
     public int timeCount() {
-        return (null != meta ? meta.timeCount : 0) + timeDelta.size();
+        resyncMeta();
+        return diskTimeCount() + timeDelta.size();
     }
 
     public boolean timeIndexEmpty() {
@@ -355,14 +428,16 @@ public class DiskIndexStore {
     }
 
     public Long timeFirstKey() {
+        resyncMeta();
         Long deltaKey = timeDelta.isEmpty() ? null : timeDelta.firstKey();
-        Long diskKey = null != meta && meta.timeCount > 0 ? readFromDisk(() -> readTimeKeyAt(0)) : null;
+        Long diskKey = diskTimeCount() > 0 ? readFromDisk(this::diskTimeFirstKey) : null;
         return minOf(deltaKey, diskKey);
     }
 
     public Long timeLastKey() {
+        resyncMeta();
         Long deltaKey = timeDelta.isEmpty() ? null : timeDelta.lastKey();
-        Long diskKey = null != meta && meta.timeCount > 0 ? readFromDisk(() -> readTimeKeyAt(meta.timeCount - 1)) : null;
+        Long diskKey = diskTimeCount() > 0 ? readFromDisk(this::diskTimeLastKey) : null;
         return maxOf(deltaKey, diskKey);
     }
 
@@ -370,8 +445,9 @@ public class DiskIndexStore {
      * @return 最小的不小于time的key对应的字节偏移，不存在则返回null
      */
     public Long timeCeiling(long time) {
+        resyncMeta();
         Map.Entry<Long, Long> deltaEntry = timeDelta.ceilingEntry(time);
-        long[] disk = null != meta && meta.timeCount > 0 ? readFromDisk(() -> diskTimeCeiling(time)) : null;
+        long[] disk = diskTimeCount() > 0 ? readFromDisk(() -> diskTimeCeiling(time)) : null;
         if (null == disk) {
             return null != deltaEntry ? deltaEntry.getValue() : null;
         }
@@ -383,21 +459,15 @@ public class DiskIndexStore {
     }
 
     public boolean containUid(String uid) {
-        if (uidDelta.containsKey(uid)) {
-            return true;
-        }
-        return null != meta && meta.uidCount > 0 && readFromDisk(() -> {
-            try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
-                 RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
-                return findUidIndex(uid, offRaf, uidRaf) >= 0;
-            }
-        });
+        resyncMeta();
+        return uidDelta.containsKey(uid) || (diskUidCount() > 0 && readFromDisk(() -> diskContainUid(uid)));
     }
 
     /**
-     * 批量筛选存在的uid：增量部分直接判断，磁盘部分单次打开索引文件完成全部二分查找
+     * 批量筛选存在的uid：增量部分直接判断，每个磁盘段单次打开索引文件完成全部二分查找
      */
     public Set<String> filterExistingUids(Collection<String> uids) {
+        resyncMeta();
         Set<String> result = new LinkedHashSet<>();
         List<String> diskCandidates = new LinkedList<>();
         for (String uid : uids) {
@@ -407,39 +477,24 @@ public class DiskIndexStore {
                 diskCandidates.add(uid);
             }
         }
-        if (null != meta && meta.uidCount > 0 && !diskCandidates.isEmpty()) {
-            readFromDisk(() -> {
-                try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
-                     RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
-                    for (String uid : diskCandidates) {
-                        if (findUidIndex(uid, offRaf, uidRaf) >= 0) {
-                            result.add(uid);
-                        }
-                    }
-                }
-                return null;
-            });
+        if (diskUidCount() > 0 && !diskCandidates.isEmpty()) {
+            readFromDisk(() -> diskFilterExistingUids(diskCandidates, result));
         }
         return result;
     }
 
     /**
-     * @return uid对应的范围列表(磁盘与增量合并)，不存在时返回null
+     * @return uid对应的范围列表(各磁盘段与增量合并)，不存在时返回null
      */
     public LinkedList<FileRange> getUidRanges(String uid) {
+        resyncMeta();
         LinkedList<FileRange> result = new LinkedList<>();
-        // 磁盘部分(可能已被并发flush推进代际，读取失败会自动重读meta重试)
-        if (null != meta && meta.uidCount > 0) {
-            LinkedList<FileRange> diskRanges = readFromDisk(() -> {
-                try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(meta.gen), "r");
-                     RandomAccessFile uidRaf = new RandomAccessFile(uidFile(meta.gen), "r")) {
-                    int index = findUidIndex(uid, offRaf, uidRaf);
-                    return index < 0 ? null : readUidRangesAt(index, offRaf, uidRaf);
-                }
+        // 磁盘段可能已被并发flush推进，读取失败会自动重读meta并重试一次
+        if (diskUidCount() > 0) {
+            readFromDisk(() -> {
+                diskAddUidRanges(uid, result);
+                return null;
             });
-            if (null != diskRanges) {
-                result.addAll(diskRanges);
-            }
         }
         // 增量部分(flush后为空)
         LinkedList<FileRange> deltaRanges = uidDelta.get(uid);
@@ -450,167 +505,301 @@ public class DiskIndexStore {
     }
 
     public void forEachTag(String tagKey, BiConsumer<String, Set<String>> consumer) {
-        // 磁盘部分：定位到首个key>=tagKey的记录，顺序扫描同key记录
-        if (null != meta && meta.tagCount > 0) {
+        resyncMeta();
+        Map<String, LinkedHashSet<String>> merged = new LinkedHashMap<>();
+        if (diskTagCount() > 0) {
             readFromDisk(() -> {
-                forEachTagOnDisk(tagKey, consumer);
+                forEachTagOnDisk(tagKey, (value, uids) -> merged.computeIfAbsent(value, k -> new LinkedHashSet<>()).addAll(uids));
                 return null;
             });
         }
-        // 增量部分(flush后为空)
         Map<String, Set<String>> deltaValues = tagDelta.get(tagKey);
         if (null != deltaValues) {
-            deltaValues.forEach(consumer);
+            deltaValues.forEach((value, uids) -> merged.computeIfAbsent(value, k -> new LinkedHashSet<>()).addAll(uids));
         }
+        merged.forEach(consumer);
+    }
+
+    public int segmentCount() {
+        return null == meta || null == meta.segments ? 0 : meta.segments.size();
     }
 
     // ********************内部方法：flush********************
 
-    private int flushTime(int newGen) throws IOException {
-        int count = 0;
-        DataInputStream in = null != meta && meta.timeCount > 0 ? newDiskStream(timeFile(meta.gen)) : null;
-        try (DataOutputStream out = newOut(timeFile(newGen))) {
-            long[] disk = readTimeRecord(in);
+    private Segment writeSegment(int gen) throws IOException {
+        Segment segment = new Segment();
+        segment.gen = gen;
+        if (timeDelta.isEmpty() && uidDelta.isEmpty() && tagDelta.isEmpty()) {
+            return segment;
+        }
+        segment.timeCount = writeDeltaSegmentTime(gen);
+        segment.uidCount = writeDeltaSegmentUid(gen);
+        segment.tagCount = writeDeltaSegmentTag(gen);
+        return segment;
+    }
+
+    private int writeDeltaSegmentTime(int gen) throws IOException {
+        try (DataOutputStream out = newOut(timeFile(gen))) {
             for (Map.Entry<Long, Long> entry : timeDelta.entrySet()) {
-                // 先写出所有小于delta key的disk记录
-                while (null != disk && disk[0] < entry.getKey()) {
-                    writeTimeRecord(out, disk);
-                    count++;
-                    disk = readTimeRecord(in);
-                }
-                // disk已有相同key时保留disk值(putIfAbsent语义)，跳过delta
-                if (null != disk && disk[0] == entry.getKey()) {
-                    writeTimeRecord(out, disk);
-                    count++;
-                    disk = readTimeRecord(in);
-                    continue;
-                }
                 out.writeLong(entry.getKey());
                 out.writeLong(entry.getValue());
-                count++;
             }
-            while (null != disk) {
-                writeTimeRecord(out, disk);
-                count++;
-                disk = readTimeRecord(in);
-            }
-        } finally {
-            closeQuietly(in);
         }
-        return count;
+        return timeDelta.size();
     }
 
-    private int flushUid(int newGen) throws IOException {
+    private int writeDeltaSegmentUid(int gen) throws IOException {
         int count = 0;
-        DataInputStream in = null != meta && meta.uidCount > 0 ? newDiskStream(uidFile(meta.gen)) : null;
         TreeMap<String, LinkedList<FileRange>> sortedDelta = new TreeMap<>(uidDelta);
-        Iterator<Map.Entry<String, LinkedList<FileRange>>> deltaIt = sortedDelta.entrySet().iterator();
-        Map.Entry<String, LinkedList<FileRange>> deltaEntry = deltaIt.hasNext() ? deltaIt.next() : null;
-        try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(uidFile(newGen))));
+        try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(uidFile(gen))));
              DataOutputStream out = new DataOutputStream(cs);
-             DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(uidOffFile(newGen))))) {
-            String[] diskUid = new String[1];
-            LinkedList<FileRange> diskRanges = new LinkedList<>();
-            boolean diskHas = readUidRecord(in, diskUid, diskRanges);
-            while (diskHas || null != deltaEntry) {
-                int cmp;
-                if (!diskHas) {
-                    cmp = 1;
-                } else if (null == deltaEntry) {
-                    cmp = -1;
-                } else {
-                    cmp = diskUid[0].compareTo(deltaEntry.getKey());
-                }
-                if (cmp < 0) {
-                    offOut.writeLong(cs.count);
-                    writeUidRecord(out, diskUid[0], diskRanges);
-                    count++;
-                    diskHas = readUidRecord(in, diskUid, diskRanges);
-                } else if (cmp > 0) {
-                    offOut.writeLong(cs.count);
-                    writeUidRecord(out, deltaEntry.getKey(), deltaEntry.getValue());
-                    count++;
-                    deltaEntry = deltaIt.hasNext() ? deltaIt.next() : null;
-                } else {
-                    // 合并disk与delta的范围
-                    LinkedList<FileRange> merged = new LinkedList<>(diskRanges);
-                    merged.addAll(deltaEntry.getValue());
-                    offOut.writeLong(cs.count);
-                    writeUidRecord(out, diskUid[0], merged);
-                    count++;
-                    diskHas = readUidRecord(in, diskUid, diskRanges);
-                    deltaEntry = deltaIt.hasNext() ? deltaIt.next() : null;
-                }
+             DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(uidOffFile(gen))))) {
+            for (Map.Entry<String, LinkedList<FileRange>> entry : sortedDelta.entrySet()) {
+                offOut.writeLong(cs.count);
+                writeUidRecord(out, entry.getKey(), entry.getValue());
+                count++;
             }
-        } finally {
-            closeQuietly(in);
         }
         return count;
     }
 
-    private int flushTag(int newGen) throws IOException {
+    private int writeDeltaSegmentTag(int gen) throws IOException {
         int count = 0;
-        DataInputStream in = null != meta && meta.tagCount > 0 ? newDiskStream(tagFile(meta.gen)) : null;
-        // 将delta整理为按(key,value)有序的结构
         TreeMap<String, TreeMap<String, Set<String>>> sortedDelta = new TreeMap<>();
         tagDelta.forEach((key, values) -> sortedDelta.computeIfAbsent(key, k -> new TreeMap<>()).putAll(values));
-        Iterator<Map.Entry<String, TreeMap<String, Set<String>>>> deltaKeyIt = sortedDelta.entrySet().iterator();
-        Map.Entry<String, TreeMap<String, Set<String>>> deltaKeyEntry = deltaKeyIt.hasNext() ? deltaKeyIt.next() : null;
-        Iterator<Map.Entry<String, Set<String>>> deltaValIt = null;
-        Map.Entry<String, Set<String>> deltaValEntry = null;
-        try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(tagFile(newGen))));
+        try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(tagFile(gen))));
              DataOutputStream out = new DataOutputStream(cs);
-             DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tagOffFile(newGen))))) {
-            String[] diskKey = new String[1], diskValue = new String[1];
-            Set<String> diskUids = new LinkedHashSet<>();
-            boolean diskHas = readTagRecord(in, diskKey, diskValue, diskUids);
-            while (diskHas || null != deltaKeyEntry) {
-                // 前进到delta的下一个值
-                while (null == deltaValEntry && null != deltaKeyEntry) {
-                    if (null == deltaValIt) {
-                        deltaValIt = deltaKeyEntry.getValue().entrySet().iterator();
-                    }
-                    if (deltaValIt.hasNext()) {
-                        deltaValEntry = deltaValIt.next();
-                        break;
-                    }
-                    deltaKeyEntry = deltaKeyIt.hasNext() ? deltaKeyIt.next() : null;
-                    deltaValIt = null;
+             DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tagOffFile(gen))))) {
+            for (Map.Entry<String, TreeMap<String, Set<String>>> keyEntry : sortedDelta.entrySet()) {
+                for (Map.Entry<String, Set<String>> valueEntry : keyEntry.getValue().entrySet()) {
+                    offOut.writeLong(cs.count);
+                    writeTagRecord(out, keyEntry.getKey(), valueEntry.getKey(), valueEntry.getValue());
+                    count++;
                 }
-                int cmp;
-                if (!diskHas && null == deltaValEntry) {
-                    break;
-                } else if (!diskHas) {
-                    cmp = 1;
-                } else if (null == deltaValEntry) {
-                    cmp = -1;
-                } else {
-                    cmp = compareKeyValue(diskKey[0], diskValue[0], deltaKeyEntry.getKey(), deltaValEntry.getKey());
+            }
+        }
+        return count;
+    }
+
+    private Segment compactSegments(List<Segment> segments, int gen) throws IOException {
+        Segment result = new Segment();
+        result.gen = gen;
+        result.timeCount = compactTime(segments, gen);
+        result.uidCount = compactUid(segments, gen);
+        result.tagCount = compactTag(segments, gen);
+        return result;
+    }
+
+    private int compactTime(List<Segment> segments, int gen) throws IOException {
+        int count = 0;
+        List<DataInputStream> inputs = new ArrayList<>();
+        PriorityQueue<TimeCursor> queue = new PriorityQueue<>((left, right) -> {
+            int cmp = Long.compare(left.key, right.key);
+            return 0 != cmp ? cmp : Integer.compare(left.source, right.source);
+        });
+        try {
+            for (int i = 0; i < segments.size(); i++) {
+                Segment segment = segments.get(i);
+                if (null == segment || segment.timeCount <= 0) {
+                    continue;
                 }
-                if (cmp < 0) {
-                    offOut.writeLong(cs.count);
-                    writeTagRecord(out, diskKey[0], diskValue[0], diskUids);
+                DataInputStream in = newDiskStream(timeFile(segment.gen));
+                inputs.add(in);
+                long[] first = readTimeRecord(in);
+                if (null != first) {
+                    TimeCursor cursor = new TimeCursor();
+                    cursor.in = in;
+                    cursor.source = i;
+                    cursor.key = first[0];
+                    cursor.value = first[1];
+                    queue.add(cursor);
+                }
+            }
+            try (DataOutputStream out = newOut(timeFile(gen))) {
+                while (!queue.isEmpty()) {
+                    TimeCursor cursor = queue.poll();
+                    long key = cursor.key;
+                    writeTimeRecord(out, new long[]{key, cursor.value});
                     count++;
-                    diskHas = readTagRecord(in, diskKey, diskValue, diskUids);
-                } else if (cmp > 0) {
-                    offOut.writeLong(cs.count);
-                    writeTagRecord(out, deltaKeyEntry.getKey(), deltaValEntry.getKey(), deltaValEntry.getValue());
-                    count++;
-                    deltaValEntry = null;
-                } else {
-                    Set<String> merged = new LinkedHashSet<>(diskUids);
-                    merged.addAll(deltaValEntry.getValue());
-                    offOut.writeLong(cs.count);
-                    writeTagRecord(out, diskKey[0], diskValue[0], merged);
-                    count++;
-                    diskHas = readTagRecord(in, diskKey, diskValue, diskUids);
-                    deltaValEntry = null;
+                    advanceTimeCursor(cursor, queue);
+                    while (!queue.isEmpty() && queue.peek().key == key) {
+                        advanceTimeCursor(queue.poll(), queue);
+                    }
                 }
             }
         } finally {
-            closeQuietly(in);
+            for (DataInputStream in : inputs) {
+                closeQuietly(in);
+            }
         }
         return count;
+    }
+
+    private int compactUid(List<Segment> segments, int gen) throws IOException {
+        int count = 0;
+        List<DataInputStream> inputs = new ArrayList<>();
+        PriorityQueue<UidCursor> queue = new PriorityQueue<>((left, right) -> {
+            int cmp = left.uid.compareTo(right.uid);
+            return 0 != cmp ? cmp : Integer.compare(left.source, right.source);
+        });
+        try {
+            for (int i = 0; i < segments.size(); i++) {
+                Segment segment = segments.get(i);
+                if (null == segment || segment.uidCount <= 0) {
+                    continue;
+                }
+                DataInputStream in = newDiskStream(uidFile(segment.gen));
+                inputs.add(in);
+                UidCursor cursor = createUidCursor(in, i);
+                if (null != cursor) {
+                    queue.add(cursor);
+                }
+            }
+            try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(uidFile(gen))));
+                 DataOutputStream out = new DataOutputStream(cs);
+                 DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(uidOffFile(gen))))) {
+                while (!queue.isEmpty()) {
+                    UidCursor cursor = queue.poll();
+                    String uid = cursor.uid;
+                    LinkedList<FileRange> ranges = new LinkedList<>(cursor.ranges);
+                    advanceUidCursor(cursor, queue);
+                    while (!queue.isEmpty() && uid.equals(queue.peek().uid)) {
+                        UidCursor duplicate = queue.poll();
+                        ranges.addAll(duplicate.ranges);
+                        advanceUidCursor(duplicate, queue);
+                    }
+                    offOut.writeLong(cs.count);
+                    writeUidRecord(out, uid, ranges);
+                    count++;
+                }
+            }
+        } finally {
+            for (DataInputStream in : inputs) {
+                closeQuietly(in);
+            }
+        }
+        return count;
+    }
+
+    private int compactTag(List<Segment> segments, int gen) throws IOException {
+        int count = 0;
+        List<DataInputStream> inputs = new ArrayList<>();
+        PriorityQueue<TagCursor> queue = new PriorityQueue<>((left, right) -> {
+            int cmp = left.key.compareTo(right.key);
+            if (0 != cmp) {
+                return cmp;
+            }
+            cmp = left.value.compareTo(right.value);
+            return 0 != cmp ? cmp : Integer.compare(left.source, right.source);
+        });
+        try {
+            for (int i = 0; i < segments.size(); i++) {
+                Segment segment = segments.get(i);
+                if (null == segment || segment.tagCount <= 0) {
+                    continue;
+                }
+                DataInputStream in = newDiskStream(tagFile(segment.gen));
+                inputs.add(in);
+                TagCursor cursor = createTagCursor(in, i);
+                if (null != cursor) {
+                    queue.add(cursor);
+                }
+            }
+            try (CountingOutputStream cs = new CountingOutputStream(new BufferedOutputStream(new FileOutputStream(tagFile(gen))));
+                 DataOutputStream out = new DataOutputStream(cs);
+                 DataOutputStream offOut = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tagOffFile(gen))))) {
+                while (!queue.isEmpty()) {
+                    TagCursor cursor = queue.poll();
+                    String key = cursor.key, value = cursor.value;
+                    Set<String> uids = new LinkedHashSet<>(cursor.uids);
+                    advanceTagCursor(cursor, queue);
+                    while (!queue.isEmpty() && key.equals(queue.peek().key) && value.equals(queue.peek().value)) {
+                        TagCursor duplicate = queue.poll();
+                        uids.addAll(duplicate.uids);
+                        advanceTagCursor(duplicate, queue);
+                    }
+                    offOut.writeLong(cs.count);
+                    writeTagRecord(out, key, value, uids);
+                    count++;
+                }
+            }
+        } finally {
+            for (DataInputStream in : inputs) {
+                closeQuietly(in);
+            }
+        }
+        return count;
+    }
+
+    private void advanceTimeCursor(TimeCursor cursor, PriorityQueue<TimeCursor> queue) throws IOException {
+        long[] next = readTimeRecord(cursor.in);
+        if (null == next) {
+            return;
+        }
+        cursor.key = next[0];
+        cursor.value = next[1];
+        queue.add(cursor);
+    }
+
+    private UidCursor createUidCursor(DataInputStream in, int source) throws IOException {
+        UidCursor cursor = new UidCursor();
+        cursor.in = in;
+        cursor.source = source;
+        if (!readUidRecord(in, cursor.uidHolder, cursor.ranges)) {
+            return null;
+        }
+        cursor.uid = cursor.uidHolder[0];
+        return cursor;
+    }
+
+    private void advanceUidCursor(UidCursor cursor, PriorityQueue<UidCursor> queue) throws IOException {
+        if (readUidRecord(cursor.in, cursor.uidHolder, cursor.ranges)) {
+            cursor.uid = cursor.uidHolder[0];
+            queue.add(cursor);
+        }
+    }
+
+    private TagCursor createTagCursor(DataInputStream in, int source) throws IOException {
+        TagCursor cursor = new TagCursor();
+        cursor.in = in;
+        cursor.source = source;
+        if (!readTagRecord(in, cursor.keyHolder, cursor.valueHolder, cursor.uids)) {
+            return null;
+        }
+        cursor.key = cursor.keyHolder[0];
+        cursor.value = cursor.valueHolder[0];
+        return cursor;
+    }
+
+    private void advanceTagCursor(TagCursor cursor, PriorityQueue<TagCursor> queue) throws IOException {
+        if (readTagRecord(cursor.in, cursor.keyHolder, cursor.valueHolder, cursor.uids)) {
+            cursor.key = cursor.keyHolder[0];
+            cursor.value = cursor.valueHolder[0];
+            queue.add(cursor);
+        }
+    }
+
+    private static final class TimeCursor {
+        DataInputStream in;
+        int source;
+        long key;
+        long value;
+    }
+
+    private static final class UidCursor {
+        DataInputStream in;
+        int source;
+        String uid;
+        String[] uidHolder = new String[1];
+        LinkedList<FileRange> ranges = new LinkedList<>();
+    }
+
+    private static final class TagCursor {
+        DataInputStream in;
+        int source;
+        String key, value;
+        String[] keyHolder = new String[1], valueHolder = new String[1];
+        Set<String> uids = new LinkedHashSet<>();
     }
 
     private void writeMeta(Meta meta) throws IOException {
@@ -719,23 +908,84 @@ public class DiskIndexStore {
         }
     }
 
+    private int diskTimeCount() {
+        int result = 0;
+        for (Segment segment : segments()) {
+            result += segment.timeCount;
+        }
+        return result;
+    }
+
+    private int diskUidCount() {
+        int result = 0;
+        for (Segment segment : segments()) {
+            result += segment.uidCount;
+        }
+        return result;
+    }
+
+    private int diskTagCount() {
+        int result = 0;
+        for (Segment segment : segments()) {
+            result += segment.tagCount;
+        }
+        return result;
+    }
+
+    private List<Segment> segments() {
+        return null == meta || null == meta.segments ? Collections.emptyList() : meta.segments;
+    }
+
+    private Long diskTimeFirstKey() throws IOException {
+        Long result = null;
+        for (Segment segment : segments()) {
+            if (segment.timeCount <= 0) {
+                continue;
+            }
+            result = minOf(result, readTimeKeyAt(segment, 0));
+        }
+        return result;
+    }
+
+    private Long diskTimeLastKey() throws IOException {
+        Long result = null;
+        for (Segment segment : segments()) {
+            if (segment.timeCount <= 0) {
+                continue;
+            }
+            result = maxOf(result, readTimeKeyAt(segment, segment.timeCount - 1));
+        }
+        return result;
+    }
+
     /**
      * @return 二分找到的ceiling记录 [key, value]，不存在时返回null
      */
     private long[] diskTimeCeiling(long time) throws IOException {
-        int index = diskTimeCeilingIndex(time);
+        long[] result = null;
+        for (Segment segment : segments()) {
+            long[] current = diskTimeCeiling(segment, time);
+            if (null != current && (null == result || current[0] < result[0])) {
+                result = current;
+            }
+        }
+        return result;
+    }
+
+    private long[] diskTimeCeiling(Segment segment, long time) throws IOException {
+        int index = diskTimeCeilingIndex(segment, time);
         if (index < 0) {
             return null;
         }
-        try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
+        try (RandomAccessFile raf = new RandomAccessFile(timeFile(segment.gen), "r")) {
             raf.seek((long) index * 16);
             return new long[]{raf.readLong(), raf.readLong()};
         }
     }
 
-    private int diskTimeCeilingIndex(long time) throws IOException {
-        try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
-            int lo = 0, hi = meta.timeCount - 1, ans = -1;
+    private int diskTimeCeilingIndex(Segment segment, long time) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(timeFile(segment.gen), "r")) {
+            int lo = 0, hi = segment.timeCount - 1, ans = -1;
             while (lo <= hi) {
                 int mid = (lo + hi) >>> 1;
                 raf.seek((long) mid * 16);
@@ -751,15 +1001,67 @@ public class DiskIndexStore {
         }
     }
 
-    private long readTimeKeyAt(int index) throws IOException {
-        try (RandomAccessFile raf = new RandomAccessFile(timeFile(meta.gen), "r")) {
+    private long readTimeKeyAt(Segment segment, int index) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(timeFile(segment.gen), "r")) {
             raf.seek((long) index * 16);
             return raf.readLong();
         }
     }
 
-    private int findUidIndex(String uid, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
-        int lo = 0, hi = meta.uidCount - 1;
+    private boolean diskContainUid(String uid) throws IOException {
+        for (Segment segment : segments()) {
+            if (segment.uidCount <= 0) {
+                continue;
+            }
+            try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(segment.gen), "r");
+                 RandomAccessFile uidRaf = new RandomAccessFile(uidFile(segment.gen), "r")) {
+                if (findUidIndex(uid, segment, offRaf, uidRaf) >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private Void diskFilterExistingUids(List<String> uids, Set<String> result) throws IOException {
+        List<String> remaining = new ArrayList<>(uids);
+        for (Segment segment : segments()) {
+            if (segment.uidCount <= 0 || remaining.isEmpty()) {
+                continue;
+            }
+            try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(segment.gen), "r");
+                 RandomAccessFile uidRaf = new RandomAccessFile(uidFile(segment.gen), "r")) {
+                Iterator<String> iterator = remaining.iterator();
+                while (iterator.hasNext()) {
+                    String uid = iterator.next();
+                    if (findUidIndex(uid, segment, offRaf, uidRaf) >= 0) {
+                        result.add(uid);
+                        iterator.remove();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private Void diskAddUidRanges(String uid, LinkedList<FileRange> result) throws IOException {
+        for (Segment segment : segments()) {
+            if (segment.uidCount <= 0) {
+                continue;
+            }
+            try (RandomAccessFile offRaf = new RandomAccessFile(uidOffFile(segment.gen), "r");
+                 RandomAccessFile uidRaf = new RandomAccessFile(uidFile(segment.gen), "r")) {
+                int index = findUidIndex(uid, segment, offRaf, uidRaf);
+                if (index >= 0) {
+                    result.addAll(readUidRangesAt(segment, index, offRaf, uidRaf));
+                }
+            }
+        }
+        return null;
+    }
+
+    private int findUidIndex(String uid, Segment segment, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
+        int lo = 0, hi = segment.uidCount - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
             offRaf.seek((long) mid * 8);
@@ -779,7 +1081,7 @@ public class DiskIndexStore {
         return -1;
     }
 
-    private LinkedList<FileRange> readUidRangesAt(int index, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
+    private LinkedList<FileRange> readUidRangesAt(Segment segment, int index, RandomAccessFile offRaf, RandomAccessFile uidRaf) throws IOException {
         offRaf.seek((long) index * 8);
         uidRaf.seek(offRaf.readLong());
         readStringFromRaf(uidRaf); // 跳过uid
@@ -794,8 +1096,8 @@ public class DiskIndexStore {
     /**
      * 找到首个key不小于tagKey的记录下标
      */
-    private int findTagStartIndex(String tagKey, RandomAccessFile offRaf, RandomAccessFile tagRaf) throws IOException {
-        int lo = 0, hi = meta.tagCount - 1, ans = meta.tagCount;
+    private int findTagStartIndex(String tagKey, Segment segment, RandomAccessFile offRaf, RandomAccessFile tagRaf) throws IOException {
+        int lo = 0, hi = segment.tagCount - 1, ans = segment.tagCount;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
             offRaf.seek((long) mid * 8);
@@ -817,23 +1119,28 @@ public class DiskIndexStore {
     }
 
     /**
-     * 从定位到的记录开始，顺序扫描同key的标签记录；单次打开文件对完成定位与扫描
+     * 依次扫描各段中定位到的同key标签记录；不同段可能出现同一(key,value)，调用方按Set合并uid
      */
     private Void forEachTagOnDisk(String tagKey, BiConsumer<String, Set<String>> consumer) throws IOException {
-        try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(meta.gen), "r");
-             RandomAccessFile tagRaf = new RandomAccessFile(tagFile(meta.gen), "r")) {
-            int index = findTagStartIndex(tagKey, offRaf, tagRaf);
-            if (index >= meta.tagCount) {
-                return null;
+        for (Segment segment : segments()) {
+            if (segment.tagCount <= 0) {
+                continue;
             }
-            tagRaf.seek(readTagOffsetAt(index, offRaf));
-            for (int i = index; i < meta.tagCount; i++) {
-                String key = readStringFromRaf(tagRaf);
-                if (!key.equals(tagKey)) {
-                    break;
+            try (RandomAccessFile offRaf = new RandomAccessFile(tagOffFile(segment.gen), "r");
+                 RandomAccessFile tagRaf = new RandomAccessFile(tagFile(segment.gen), "r")) {
+                int index = findTagStartIndex(tagKey, segment, offRaf, tagRaf);
+                if (index >= segment.tagCount) {
+                    continue;
                 }
-                String value = readStringFromRaf(tagRaf);
-                consumer.accept(value, readUidSetFromRaf(tagRaf));
+                tagRaf.seek(readTagOffsetAt(index, offRaf));
+                for (int i = index; i < segment.tagCount; i++) {
+                    String key = readStringFromRaf(tagRaf);
+                    if (!key.equals(tagKey)) {
+                        break;
+                    }
+                    String value = readStringFromRaf(tagRaf);
+                    consumer.accept(value, readUidSetFromRaf(tagRaf));
+                }
             }
         }
         return null;
@@ -889,10 +1196,11 @@ public class DiskIndexStore {
     }
 
     /**
-     * 执行磁盘读取；若因并发flush删除了本实例持有的旧代文件而失败，<br/>
-     * 则重读磁盘上的meta文件(原子替换的提交点，始终指向最新完整代)并重试一次
+     * 执行磁盘读取；每次读取先同步最新meta，使旧store在并发flush后自动看到新增/归并段。<br/>
+     * 若读取仍因并发删除失败，则再重读meta并重试一次
      */
     private <T> T readFromDisk(DiskReadTask<T> task) {
+        resyncMeta();
         try {
             return task.run();
         } catch (IOException e) {
@@ -906,6 +1214,16 @@ public class DiskIndexStore {
                 }
             }
             throw new LogException("磁盘索引读取异常:" + e.getMessage());
+        }
+    }
+
+    private void resyncMeta() {
+        if (null == meta) {
+            return;
+        }
+        Meta latest = loadMetaQuietly();
+        if (null != latest && latest.gen != meta.gen) {
+            this.meta = latest;
         }
     }
 
@@ -930,11 +1248,16 @@ public class DiskIndexStore {
                 || !meta.configMd5.equals(calcConfigMd5(config))
                 || !meta.firstLineText.equals(firstLineText)
                 || meta.scannedBytes < 0 || meta.scannedBytes > logFile.length()
-                || meta.gen < 1
-                || (meta.timeCount > 0 && timeFile(baseFile, meta.gen).length() != (long) meta.timeCount * 16)
-                || (meta.uidCount > 0 && uidOffFile(baseFile, meta.gen).length() != (long) meta.uidCount * 8)
-                || (meta.tagCount > 0 && tagOffFile(baseFile, meta.gen).length() != (long) meta.tagCount * 8)) {
+                || meta.gen < 1 || null == meta.segments) {
             return false;
+        }
+        for (Segment segment : meta.segments) {
+            if (null == segment || segment.gen < 1 || segment.gen > meta.gen
+                    || (segment.timeCount > 0 && timeFile(baseFile, segment.gen).length() != (long) segment.timeCount * 16)
+                    || (segment.uidCount > 0 && uidOffFile(baseFile, segment.gen).length() != (long) segment.uidCount * 8)
+                    || (segment.tagCount > 0 && tagOffFile(baseFile, segment.gen).length() != (long) segment.tagCount * 8)) {
+                return false;
+            }
         }
         return true;
     }
@@ -1131,7 +1454,7 @@ public class DiskIndexStore {
     }
 
     /**
-     * 删除指定代的索引文件(不包含meta)，更早的崩溃残留交给sweepIndexDir按阈值清理
+     * 删除指定段的索引文件(不包含meta)，更早的崩溃残留交给sweepIndexDir按阈值清理
      */
     private static void deleteStoreFiles(String base, int gen) {
         if (gen < 1) {
@@ -1142,6 +1465,30 @@ public class DiskIndexStore {
         deleteQuietly(uidOffFile(base, gen));
         deleteQuietly(tagFile(base, gen));
         deleteQuietly(tagOffFile(base, gen));
+    }
+
+    private static void deleteMetaFiles(String base, Meta meta) {
+        if (null == meta || null == meta.segments) {
+            deleteAllIndexFiles(base);
+            return;
+        }
+        for (Segment segment : meta.segments) {
+            if (null != segment) {
+                deleteStoreFiles(base, segment.gen);
+            }
+        }
+    }
+
+    private static void deleteAllIndexFiles(String base) {
+        File parent = new File(base).getParentFile();
+        String name = new File(base).getName();
+        File[] files = null != parent ? parent.listFiles((d, fileName) -> fileName.startsWith(name)) : null;
+        if (null == files) {
+            return;
+        }
+        for (File file : files) {
+            deleteQuietly(file);
+        }
     }
 
     // ********************孤儿清理********************
@@ -1285,9 +1632,7 @@ public class DiskIndexStore {
         private static final long serialVersionUID = 1L;
 
         int gen;
-        int timeCount;
-        int uidCount;
-        int tagCount;
+        List<Segment> segments = new ArrayList<>();
         long scannedBytes;
         String configMd5;
         String firstLineText;
@@ -1295,6 +1640,15 @@ public class DiskIndexStore {
         String entryName;
         String sourceFingerprint;
         Map<String, LogPack> uidTempMap;
+    }
+
+    private static class Segment implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        int gen;
+        int timeCount;
+        int uidCount;
+        int tagCount;
     }
 
     private static class CountingOutputStream extends FilterOutputStream {

@@ -185,6 +185,48 @@ class DiskIndexStoreTest {
     }
 
     @Test
+    void testIncrementalFlushAppendsSegmentWithoutRewritingOldSegment() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+        File firstSegment = new File(indexDir, base + ".time.g1");
+        long firstLength = firstSegment.length();
+        byte[] firstBytes = Files.readAllBytes(firstSegment.toPath());
+
+        writeLines(file, APPEND_LINES, true);
+        scan(newService(), file);
+
+        LogIndexes restored = LogIndexes.restore(newConfig(LINE_REGEX), file);
+        assertNotNull(restored);
+        assertEquals(2, restored.store.segmentCount(), "第二次flush应新增独立增量段");
+        assertEquals(5, restored.store.timeCount(), "逻辑时间索引应合并两段");
+        assertEquals(firstLength, firstSegment.length(), "旧段不应被重写");
+        assertArrayEquals(firstBytes, Files.readAllBytes(firstSegment.toPath()), "旧段内容应保持不变");
+        assertTrue(new File(indexDir, base + ".time.g2").isFile(), "新段应使用下一代文件");
+    }
+
+    @Test
+    void testManySmallFlushesCompactSegments() throws Exception {
+        File file = newLogFile(INIT_LINES);
+        scan(newService(), file);
+        for (int i = 0; i < 16; i++) {
+            writeLines(file, new String[]{
+                    String.format("2026-11-11 16:%02d:00 INFO t%d u%d {c}-compact-%d", i, i, i, i)
+            }, true);
+            scan(newService(), file);
+        }
+        File indexDir = DiskIndexStore.getIndexDir(newConfig(LINE_REGEX), file);
+        String base = baseNameOf(file);
+
+        LogIndexes restored = LogIndexes.restore(newConfig(LINE_REGEX), file);
+        assertNotNull(restored);
+        assertTrue(restored.store.segmentCount() <= 8, "多次小flush后段数应被归并阈值控制");
+        assertEquals(19, restored.store.timeCount(), "归并后应保留全部时间索引");
+        assertFalse(new File(indexDir, base + ".time.g1").isFile(), "首次归并后旧段应删除");
+    }
+
+    @Test
     void testInvalidOnFileRewritten() throws Exception {
         File file = newLogFile(INIT_LINES);
         scan(newService(), file);
@@ -394,8 +436,10 @@ class DiskIndexStoreTest {
         assertEquals(expectedMethods, methods, "切换tag key后应继续写入后续值");
 
         File indexDir = DiskIndexStore.getIndexDir(config, file);
-        assertEquals(40L, new File(indexDir, baseNameOf(file) + ".tagoff.g2").length(),
-                "5个唯一(key,value)应对应5条偏移");
+        String base = baseNameOf(file);
+        assertEquals(24L, new File(indexDir, base + ".tagoff.g1").length(), "首次flush应写3条标签偏移");
+        assertEquals(24L, new File(indexDir, base + ".tagoff.g2").length(), "第二次flush应追加自身3条标签偏移");
+        assertEquals(2, restored.store.segmentCount(), "未达到归并阈值时应保留独立增量段");
     }
 
     @Test
