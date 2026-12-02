@@ -90,7 +90,7 @@
     {
       "name": "config.index-refresh-interval-sec",
       "type": "java.lang.Integer",
-      "description": "当天磁盘索引的定时刷新间隔(秒)；留空(null)或小于等于0表示关闭；启用后仅刷新当天文件与后台待补建文件，历史范围由手动days参数指定."
+      "description": "当天磁盘索引的定时刷新间隔(秒)；留空(null)或小于等于0表示关闭；启用后仅刷新当天文件与后台待补建文件，历史日期由手动dates参数指定."
     }
   ],
   "hints": [

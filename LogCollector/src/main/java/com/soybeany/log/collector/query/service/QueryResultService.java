@@ -308,13 +308,13 @@ public class QueryResultService implements Closeable {
     private boolean markPendingIndex(File logFile, List<String> msgs) {
         String name = "“" + logFile.getName() + "”";
         if (pendingIndexFiles.size() >= MAX_PENDING_INDEX_FILES && !pendingIndexFiles.contains(logFile)) {
-            msgs.add(name + "尚无有效磁盘索引，待补建队列已满，请调用refreshIndexes?days=N手动刷新；或添加syncScan=true立即建索引");
+            msgs.add(name + "尚无有效磁盘索引，待补建队列已满，请调用refreshIndexes?dates=yyyy-MM-dd手动刷新；或添加syncScan=true立即建索引");
             return false;
         }
         boolean added = pendingIndexFiles.add(logFile);
         String queueDesc = added ? "已加入后台补建队列" : "后台补建中";
         msgs.add(name + "尚无有效磁盘索引，" + queueDesc
-                + "(下一轮定时刷新后可用)；也可添加syncScan=true立即建索引，或调用refreshIndexes?days=N手动刷新");
+                + "(下一轮定时刷新后可用)；也可添加syncScan=true立即建索引，或调用refreshIndexes?dates=yyyy-MM-dd手动刷新");
         return true;
     }
 

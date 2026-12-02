@@ -2,6 +2,7 @@ package com.soybeany.log.demo.controller;
 
 import com.soybeany.log.collector.LogCollector;
 import com.soybeany.log.collector.common.data.LogCollectConfig;
+import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.exporter.DirectReadLogExporter;
 import com.soybeany.log.collector.query.exporter.GsonLogExporter;
 import com.soybeany.log.collector.query.exporter.PackLogExporter;
@@ -23,6 +24,11 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -40,6 +46,8 @@ public class QueryController {
 
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(QueryController.class);
     private static final int DEFAULT_REFRESH_DAYS = 1;
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     @Autowired
     private AppConfig appConfig;
@@ -88,7 +96,7 @@ public class QueryController {
                 .defaultTimeSupports()
                 .addOthers("索引刷新与临时文件",
                         resolveRefreshScheduleDesc(),
-                        "手动刷新：POST /query/refreshIndexes?days=N 立即刷新最近N天的磁盘索引并顺带清扫临时文件；不传N时仅刷新当天",
+                        "手动刷新：POST /query/refreshIndexes?dates=yyyy-MM-dd 可重复传入具体日期；不传dates时仅刷新当天",
                         "超出当天窗口的历史文件：查询时会登记到后台补建队列，下一轮定时刷新自动建索引；也可指定syncScan=true立即建索引",
                         "跨天滚动：当天日志重命名为历史文件后，索引组会自动迁移到新文件名，无需全量重建",
                         "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
@@ -100,15 +108,26 @@ public class QueryController {
     }
 
     /**
-     * 手动触发索引刷新(定时器之外的用户入口)：覆盖最近N天的文件，顺带清扫临时文件。<br/>
-     * days用于显式查询更长历史范围；不传或小于1时按当天处理。
+     * 手动触发指定日期的索引刷新(定时器之外的用户入口)。<br/>
+     * dates支持重复参数或逗号/分号分隔；不传时刷新当天。刷新完成后再按日期跨度清扫。
      */
     @PostMapping("/refreshIndexes")
-    public String refreshIndexes(@RequestParam(required = false) Integer days) {
-        int recentDays = null != days && days > 0 ? days : DEFAULT_REFRESH_DAYS;
-        queryService.sweepFiles(recentDays);
-        queryService.refreshIndexes(recentDays);
-        return "索引刷新完成";
+    public String refreshIndexes(@RequestParam(required = false) List<String> dates) {
+        try {
+            TreeSet<LocalDate> targetDates = parseDates(dates);
+            if (targetDates.isEmpty()) {
+                queryService.sweepFiles(DEFAULT_REFRESH_DAYS);
+                queryService.refreshIndexes(DEFAULT_REFRESH_DAYS);
+                return "当天索引刷新完成";
+            }
+            for (LocalDate date : targetDates) {
+                queryService.refreshIndexes(newDateRangeParam(date, date));
+            }
+            queryService.sweepFiles(newDateRangeParam(targetDates.first(), targetDates.last()));
+            return "索引刷新完成:" + targetDates;
+        } catch (DateTimeParseException e) {
+            return "日期格式必须为yyyy-MM-dd";
+        }
     }
 
     @PostConstruct
@@ -146,6 +165,32 @@ public class QueryController {
 
     private static boolean isEnabled(Integer intervalSec) {
         return null != intervalSec && intervalSec > 0;
+    }
+
+    private static TreeSet<LocalDate> parseDates(List<String> values) {
+        TreeSet<LocalDate> result = new TreeSet<>();
+        if (null == values) {
+            return result;
+        }
+        for (String value : values) {
+            if (null == value || value.trim().isEmpty()) {
+                continue;
+            }
+            for (String item : value.trim().split("[,;]")) {
+                if (!item.trim().isEmpty()) {
+                    result.add(LocalDate.parse(item.trim(), DATE_FORMATTER));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static FileParam newDateRangeParam(LocalDate fromDate, LocalDate toDate) {
+        FileParam param = new FileParam();
+        param.setFromTime(fromDate.atStartOfDay().format(DATE_TIME_FORMATTER), false);
+        param.setToTime(toDate.atTime(23, 59, 59).format(DATE_TIME_FORMATTER), false);
+        param.validateTime();
+        return param;
     }
 
     private String resolveRefreshScheduleDesc() {

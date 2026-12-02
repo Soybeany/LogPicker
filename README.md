@@ -19,7 +19,7 @@
 
 #### 1. 自动发现范围
 
-定时任务只预热当天自然日，即从今天零点至当前时间；手动刷新和查询仍可通过 `days` 指定最近 N 个自然日。`DayBasedRollingFileProvider`
+定时任务只预热当天自然日，即从今天零点至当前时间；手动刷新接口可传入具体日期数组，查询仍通过 `fromTime`/`toTime` 指定时间范围。`DayBasedRollingFileProvider`
 按以下规则发现文件：
 
 * 先匹配当天固定文件名，再匹配历史文件名模板。
@@ -32,8 +32,8 @@
 #### 2. 普通日志与 ZIP 的索引创建、更新
 
 * **定时刷新**：`index-refresh-interval-sec` 配置有效时，示例每 30 秒触发一次，只扫描当天日志及查询登记的待补建文件。首次遇到文件时全量建索引，之后仅从上次扫描位置增量扫描，完成后写入磁盘并释放加载器。
-* **按需预热**：调用 `queryService.refreshIndexes(days)` 可立即建立指定历史范围的索引；框架只负责提供能力，不会在 `QueryService` 构造时自动启动定时任务。
-* **手动刷新**：`POST /query/refreshIndexes?days=N` 先按 N 天窗口清扫，再刷新索引；不传 N 或 N 小于 1 时按当天处理。
+* **按需预热**：调用 `queryService.refreshIndexes(FileParam)` 可立即建立指定日期范围的索引；框架只负责提供能力，不会在 `QueryService` 构造时自动启动定时任务。
+* **手动刷新**：`POST /query/refreshIndexes?dates=yyyy-MM-dd` 接受重复参数或逗号/分号分隔的具体日期；接口按每个日期分别刷新，再按首末日期跨度清扫。不传 `dates` 时只刷新当天。
 * **查询默认不扫描**：查询只读加载磁盘索引，因此刚启动或刚追加日志后，默认查询可能存在索引滞后。
 * **无索引时后台补建**：查询发现文件尚无有效索引时，登记到 `pendingIndexFiles`，下一轮 `refreshIndexes` 无论窗口大小都会合并扫描该文件；队列最多 100 个。默认情况下当前这次查询拿不到待补建的数据。
 * **同步补扫**：查询参数 `syncScan=true` 时，在请求线程内从磁盘恢复索引并增量补扫，本次查询可读到新增数据，但请求耗时会包含扫描耗时。
@@ -97,7 +97,7 @@ ZIP 不直接作为随机读取源。刷新或查询遇到 ZIP 时，`ZipLogFile
 | `config.line-parse-regex`、`config.tag-parse-regex`、`config.line-time-format` | 无默认值 | 行、标签解析和时间格式；变更会使旧索引失效并重建 |
 | `config.tags-to-index` | 空列表 | 需要建立索引的标签；变更会使旧索引失效并重建 |
 | `syncScan`（查询参数） | `false` | 是否在请求线程内同步补扫增量并首次建索引 |
-| `days`（手动刷新参数） | 不传或小于 1 时为 1 天 | 覆盖最近 N 天的文件发现、建索引与索引保留范围 |
+| `dates`（手动刷新参数） | 不传时刷新当天 | 指定要预热的具体日期数组，支持重复参数及逗号/分号分隔；仅这些日期会逐个刷新 |
 
 以下阈值是代码常量，当前不提供配置项：用户查询最多文件数 10、后台待补建队列 100、普通/ZIP 索引孤儿与最近查询宽限上限 1 小时、
 ZIP 缓存清扫间隔 1 小时、查询结果文件额外清扫宽限 60 秒。
@@ -146,16 +146,16 @@ ZIP 缓存清扫间隔 1 小时、查询结果文件额外清扫宽限 60 秒。
 * 在 `@PostConstruct` 中初始化并创建 **QueryService 单例**，并立即预热一次索引，否则首个查询会命中空索引：
   ```java
   queryService = LogCollector.query(config).build(fileProvider);
-  queryService.refreshIndexes(days);  // 扫描：增量写入磁盘索引
-  queryService.sweepFiles(days);      // 清扫：过期结果文件与孤儿索引
+  queryService.refreshIndexes(1);  // 扫描：增量写入当天磁盘索引
+  queryService.sweepFiles(1);      // 清扫：过期结果文件与窗口外索引
   ```
-  历史文件首次全量建索引发生在刷新阶段，不会拖慢查询请求。
+  历史日期可再调用 `refreshIndexes(FileParam)` 指定具体日期范围，或按需使用 `syncScan=true`。
 * 配置定时器(**触发-执行分离**)：定时器线程只按周期打点，`refreshIndexes` 与 `sweepFiles`
   分别提交到两个独立工作线程并行执行，各自用 `AtomicBoolean` CAS 防任务堆积。
   完整装配参考 `BootModule/LogCollectorDemo/src/main/java/com/soybeany/log/demo/controller/QueryController.java`
-* 提供「查询日志」「帮助」api，并建议额外提供手动刷新入口 `POST /query/refreshIndexes?days=N`(先 sweepFiles 再 refreshIndexes)；查更早的历史日志时显式传入 `days`，不传则只处理当天
+* 提供「查询日志」「帮助」api，并建议额外提供手动刷新入口 `POST /query/refreshIndexes?dates=yyyy-MM-dd`；需要预热多个历史日期时重复传入 `dates`，不传则只处理当天
 * 查询参数 `syncScan=true`：需要在本次请求内同步补扫增量时使用，默认 false(开启后该次请求会包含补扫耗时)
-* 超出当天定时刷新窗口的历史文件：查询发现无磁盘索引时只登记到后台补建队列，**下一轮定时刷新仍会处理待补建文件**；也可 `syncScan=true` 立即建索引，或调用 `refreshIndexes?days=N` 手动刷新
+* 超出当天定时刷新窗口的历史文件：查询发现无磁盘索引时只登记到后台补建队列，**下一轮定时刷新仍会处理待补建文件**；也可 `syncScan=true` 立即建索引，或调用 `refreshIndexes?dates=yyyy-MM-dd` 手动刷新
 * 在 `@PreDestroy` 中依次停止定时器与两个工作线程，并调用 `queryService.close()`(释放 holder、删除查询临时目录)
 * 标签模块继承 `TagWriteListener`，可按需重写几个 protected 方法
 * 调用「帮助」接口(`/query/help`)查看使用说明，并开始日志查询
