@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class QueryController {
 
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(QueryController.class);
+    private static final int DEFAULT_REFRESH_DAYS = 1;
 
     @Autowired
     private AppConfig appConfig;
@@ -87,24 +88,24 @@ public class QueryController {
                 .defaultTimeSupports()
                 .addOthers("索引刷新与临时文件",
                         resolveRefreshScheduleDesc(),
-                        "手动刷新：POST /query/refreshIndexes?days=N 立即刷新最近N天的磁盘索引并顺带清扫临时文件(查更早的历史日志时调大N)",
-                        "超出定时刷新窗口的历史文件：查询时会登记到后台补建队列，下一轮定时刷新自动建索引；也可指定syncScan=true立即建索引",
+                        "手动刷新：POST /query/refreshIndexes?days=N 立即刷新最近N天的磁盘索引并顺带清扫临时文件；不传N时仅刷新当天",
+                        "超出当天窗口的历史文件：查询时会登记到后台补建队列，下一轮定时刷新自动建索引；也可指定syncScan=true立即建索引",
                         "跨天滚动：当天日志重命名为历史文件后，索引组会自动迁移到新文件名，无需全量重建",
                         "查询结果保留" + appConfig.resultRetainSec + "秒(滑动续期)，超时后resultId失效，分页需重新查询",
                         "磁盘索引目录：" + resolveIndexDirDesc(),
                         "临时文件目录：" + resolveTempDirDesc() + "；ZIP解压缓存保留" + appConfig.zipCacheRetainSec + "秒(滑动续期)",
-                        "普通日志与ZIP索引统一按刷新窗口保留；窗口外索引在后续清扫中删除，在途查询和最近翻页文件会临时保留",
+                        "普通日志与ZIP索引统一按本次刷新窗口保留；定时任务默认只维护当天，窗口外索引在后续清扫中删除，在途查询和最近翻页文件会临时保留",
                         "查询结果临时文件：页面结果与跨页状态均落盘，过期或服务关闭时自动清理")
                 .build();
     }
 
     /**
      * 手动触发索引刷新(定时器之外的用户入口)：覆盖最近N天的文件，顺带清扫临时文件。<br/>
-     * days可指定更长历史范围(如查30天前的日志时传days=30)，不传则使用配置值
+     * days用于显式查询更长历史范围；不传或小于1时按当天处理。
      */
     @PostMapping("/refreshIndexes")
     public String refreshIndexes(@RequestParam(required = false) Integer days) {
-        int recentDays = null != days && days > 0 ? days : resolveRefreshDays();
+        int recentDays = null != days && days > 0 ? days : DEFAULT_REFRESH_DAYS;
         queryService.sweepFiles(recentDays);
         queryService.refreshIndexes(recentDays);
         return "索引刷新完成";
@@ -115,8 +116,9 @@ public class QueryController {
         LogCollectConfig config = appConfig.toLogCollectConfig();
         FileProvider fileProvider = new DayBasedRollingFileProvider(appConfig.dirToScan, appConfig.logTodayFileName, appConfig.logHistoryFileName, config);
         queryService = LogCollector.query(config).build(fileProvider);
-        // 按配置周期触发最近N天文件的清扫与增量扫描，两者分别投递到独立工作线程异步执行
-        if (appConfig.indexRefreshIntervalSec > 0) {
+        // 配置有效时按周期触发当天文件的清扫与增量扫描，两者分别投递到独立工作线程异步执行
+        if (isEnabled(appConfig.indexRefreshIntervalSec)) {
+            int intervalSec = appConfig.indexRefreshIntervalSec;
             refreshExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "log-index-refresh-timer");
                 thread.setDaemon(true);
@@ -133,7 +135,7 @@ public class QueryController {
                 return thread;
             });
             refreshExecutor.scheduleWithFixedDelay(this::triggerRefreshQuietly,
-                    appConfig.indexRefreshIntervalSec, appConfig.indexRefreshIntervalSec, TimeUnit.SECONDS);
+                    intervalSec, intervalSec, TimeUnit.SECONDS);
         }
     }
 
@@ -142,18 +144,14 @@ public class QueryController {
                 ? appConfig.logTempDir : System.getProperty("java.io.tmpdir");
     }
 
-    /**
-     * 定时/手动刷新覆盖的天数，未配置时默认3天
-     */
-    private int resolveRefreshDays() {
-        return appConfig.indexRefreshDays > 0 ? appConfig.indexRefreshDays : 3;
+    private static boolean isEnabled(Integer intervalSec) {
+        return null != intervalSec && intervalSec > 0;
     }
 
     private String resolveRefreshScheduleDesc() {
-        return appConfig.indexRefreshIntervalSec > 0
-                ? "定时刷新：每" + appConfig.indexRefreshIntervalSec + "秒扫描最近" + resolveRefreshDays()
-                        + "天的日志文件并增量写入磁盘索引；清扫任务在独立线程并行执行"
-                : "定时刷新：已关闭(indexRefreshIntervalSec=0)，需手动调用POST /query/refreshIndexes，或在请求中指定syncScan=true";
+        return isEnabled(appConfig.indexRefreshIntervalSec)
+                ? "定时刷新：每" + appConfig.indexRefreshIntervalSec + "秒扫描当天日志文件并增量写入磁盘索引；清扫任务在独立线程并行执行"
+                : "定时刷新：已关闭(indexRefreshIntervalSec未配置或小于等于0)，需手动调用POST /query/refreshIndexes，或在请求中指定syncScan=true";
     }
 
     private String resolveIndexDirDesc() {
@@ -172,7 +170,7 @@ public class QueryController {
             try {
                 sweepWorker.execute(() -> {
                     try {
-                        queryService.sweepFiles(resolveRefreshDays());
+                        queryService.sweepFiles(DEFAULT_REFRESH_DAYS);
                     } catch (Exception e) {
                         LOG.warn("临时文件定时清扫失败: {}", e.getMessage());
                     } finally {
@@ -188,7 +186,7 @@ public class QueryController {
             try {
                 refreshWorker.execute(() -> {
                     try {
-                        queryService.refreshIndexes(resolveRefreshDays());
+                        queryService.refreshIndexes(DEFAULT_REFRESH_DAYS);
                     } catch (Exception e) {
                         LOG.warn("索引定时刷新失败: {}", e.getMessage());
                     } finally {

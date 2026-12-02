@@ -90,12 +90,7 @@
     {
       "name": "config.index-refresh-interval-sec",
       "type": "java.lang.Integer",
-      "description": "磁盘索引的定时刷新间隔(秒)，0表示关闭；定时刷新负责预建索引，清扫由独立任务执行."
-    },
-    {
-      "name": "config.index-refresh-days",
-      "type": "java.lang.Integer",
-      "description": "定时/手动刷新覆盖最近N天的日志文件(含历史文件)，同时作为普通日志与ZIP索引的保留窗口，未配置或小于1时默认3天."
+      "description": "当天磁盘索引的定时刷新间隔(秒)；留空(null)或小于等于0表示关闭；启用后仅刷新当天文件与后台待补建文件，历史范围由手动days参数指定."
     }
   ],
   "hints": [

@@ -32,8 +32,7 @@ public class AppConfig {
     public String logTempDir;
     public int zipCacheRetainSec = com.soybeany.log.collector.common.data.LogCollectConfig.DEFAULT_ZIP_CACHE_RETAIN_SEC;
     public String indexSnapshotDir;
-    public int indexRefreshIntervalSec;
-    public int indexRefreshDays;
+    public Integer indexRefreshIntervalSec;
 
     // ********************设置方法********************
 
@@ -101,12 +100,8 @@ public class AppConfig {
         this.indexSnapshotDir = indexSnapshotDir;
     }
 
-    public void setIndexRefreshIntervalSec(int indexRefreshIntervalSec) {
+    public void setIndexRefreshIntervalSec(Integer indexRefreshIntervalSec) {
         this.indexRefreshIntervalSec = indexRefreshIntervalSec;
-    }
-
-    public void setIndexRefreshDays(int indexRefreshDays) {
-        this.indexRefreshDays = indexRefreshDays;
     }
 
     // ********************自定义方法********************
