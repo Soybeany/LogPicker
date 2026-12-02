@@ -6,6 +6,7 @@ import com.soybeany.log.collector.common.model.loader.RangesLogLineLoader;
 import com.soybeany.log.collector.common.service.RangeService;
 import com.soybeany.log.collector.query.data.FileParam;
 import com.soybeany.log.collector.query.data.QueryContext;
+import com.soybeany.log.collector.query.data.QueryDiagnostics;
 import com.soybeany.log.collector.query.data.QueryIndexes;
 import com.soybeany.log.collector.query.data.QueryParam;
 import com.soybeany.log.collector.query.data.QueryResult;
@@ -55,6 +56,7 @@ public class QueryService implements Closeable {
     }
 
     public <T> T simpleQueryWithMultiValueParam(Map<String, String[]> param, LogExporter<T> logExporter) {
+        long entryNanos = System.nanoTime();
         Lock resultLock = queryResultService.getResultLock(QueryParam.getResultId(param));
         if (null != resultLock) {
             resultLock.lock();
@@ -63,6 +65,7 @@ public class QueryService implements Closeable {
             QueryResult result = queryResultService.getResult(param);
             try {
                 result.lock();
+                result.context.diagnostics.markRequestStart(entryNanos);
                 AutoCloseable indexRetention = queryResultService.retainIndexFiles(result.context.logFileRefs.keySet());
                 try {
                     if (null == result.logPacks) {
@@ -73,9 +76,11 @@ public class QueryService implements Closeable {
                             formalLogPacks = queryLogPacks(result);
                         } finally {
                             result.stopTimeRecord();
+                            result.context.diagnostics.completeMidTiming();
                             READ_BYTES_LOCAL.remove();
                         }
                         queryResultService.savePage(result, formalLogPacks);
+                        result.context.diagnostics.completeSaveTiming();
                     }
                 } catch (Exception e) {
                     throw new LogException(e);
@@ -177,7 +182,7 @@ public class QueryService implements Closeable {
                     }
                 }
             } finally {
-                result.context.diagnostics.recordPageStage("日志读取", System.nanoTime() - startNanos);
+                result.context.diagnostics.recordMidStage("中.日志读取", System.nanoTime() - startNanos);
             }
         } finally {
             // 释放加载器持有器
@@ -194,17 +199,28 @@ public class QueryService implements Closeable {
         // 返回结果
         startNanos = System.nanoTime();
         pagingAndSort(result, formalLogPacks);
-        int remainingUids = result.context.unfilteredUidSet.size();
-        int remainingRangeFiles = result.context.queryRanges.size();
-        int remainingRanges = result.context.queryRanges.values().stream().mapToInt(List::size).sum();
-        int unusedResults = result.context.unusedFilteredResults.size();
-        int tempPacks = result.context.uidTempMap.size();
-        boolean hasNext = null != result.nextId;
-        result.context.diagnostics.recordPageStage("结果整理", System.nanoTime() - startNanos);
-        result.context.diagnostics.appendPageMessages(result.msgList, formalLogPacks.size(),
-                result.context.queryParam.getCountLimit(), hasNext, remainingUids, remainingRangeFiles,
-                remainingRanges, unusedResults, tempPacks);
+        QueryDiagnostics diagnostics = result.context.diagnostics;
+        diagnostics.setQueryBytes(READ_BYTES_LOCAL.get());
+        diagnostics.setPageResult(formalLogPacks.size(), result.context.queryParam.getCountLimit(),
+                null != result.nextId, result.context.unfilteredUidSet.size(), result.context.queryRanges.size(),
+                result.context.queryRanges.values().stream().mapToInt(List::size).sum(),
+                result.context.unusedFilteredResults.size(), result.context.uidTempMap.size());
+        diagnostics.recordMidStage("中.结果整理", System.nanoTime() - startNanos);
+        fillEndReason(result, formalLogPacks, diagnostics);
         return formalLogPacks;
+    }
+
+    /**
+     * 无可用索引导致未执行搜索时，结束原因需与“已穷尽”区分开，避免把索引缺失误读成日志中无匹配内容
+     */
+    private void fillEndReason(QueryResult result, List<LogPack> formalLogPacks, QueryDiagnostics diagnostics) {
+        if (!formalLogPacks.isEmpty()) {
+            return;
+        }
+        int noIndex = diagnostics.countFilesWithoutIndex();
+        if (noIndex > 0) {
+            result.endReason = "无可用索引，已跳过" + noIndex + "个文件";
+        }
     }
 
     private void closeQuietly(AutoCloseable closeable) {
@@ -395,7 +411,7 @@ public class QueryService implements Closeable {
             return false;
         } finally {
             context.diagnostics.filterCheck(filtered);
-            context.diagnostics.recordPageStage("过滤", System.nanoTime() - startNanos);
+            context.diagnostics.recordMidStage("中.过滤", System.nanoTime() - startNanos);
         }
     }
 
@@ -406,9 +422,6 @@ public class QueryService implements Closeable {
         for (LogPack logPack : formalLogPacks) {
             Collections.sort(logPack.logLines);
         }
-        // 设置结果
-        result.msgList.add("总查询字节数:" + READ_BYTES_LOCAL.get());
-        result.msgList.add("结果条数:" + formalLogPacks.size() + "(max:" + result.context.queryParam.getCountLimit() + ")");
     }
 
     private void setPageable(QueryResult result) {

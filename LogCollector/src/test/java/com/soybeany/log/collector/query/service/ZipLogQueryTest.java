@@ -103,8 +103,8 @@ class ZipLogQueryTest {
             return new DirectReadLogExporter().export(result);
         });
         assertTrue(restarted.contains("first") && restarted.contains("second") && restarted.contains("third"));
-        assertTrue(reloaded[0].context.msgList.stream().anyMatch(msg -> msg.contains("索引已从磁盘加载")),
-                "新缓存路径应复用源ZIP的磁盘索引:" + reloaded[0].msgList);
+        assertTrue(reloaded[0].getAllMsg().stream().anyMatch(msg -> msg.contains("状态=已加载")),
+                "新缓存路径应复用源ZIP的磁盘索引:" + reloaded[0].getAllMsg());
     }
 
     @Test
@@ -124,8 +124,8 @@ class ZipLogQueryTest {
         });
 
         assertTrue(content.contains("from-refresh"));
-        assertTrue(result[0].context.msgList.stream().anyMatch(msg -> msg.contains("索引已从磁盘加载")),
-                "定时刷新建立的ZIP索引应被后续查询复用:" + result[0].context.msgList);
+        assertTrue(result[0].getAllMsg().stream().anyMatch(msg -> msg.contains("状态=已加载")),
+                "定时刷新建立的ZIP索引应被后续查询复用:" + result[0].getAllMsg());
     }
 
     @Test
@@ -227,7 +227,7 @@ class ZipLogQueryTest {
         service = newService(zip);
 
         String msg = service.simpleQueryWithMultiValueParam(param(true, 10),
-                result -> String.join("\n", result.context.msgList));
+                result -> String.join("\n", result.getAllMsg()));
 
         assertTrue(msg.contains("初始化失败"), "损坏ZIP应转化为可诊断的文件初始化失败:" + msg);
         assertTrue(msg.contains("broken.zip"));

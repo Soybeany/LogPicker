@@ -45,11 +45,11 @@ public class TagContainsModuleFactory implements ModuleFactory {
         // 按需创建处理器
         if (!indexedTagsReceiver.isEmpty()) {
             preprocessors.add(new LimiterImpl(rangeService, indexedTagsReceiver));
-            context.msgList.add("使用索引型的tags:" + indexedTagsReceiver.keySet());
+            context.diagnostics.addIndexedTags(new ArrayList<>(indexedTagsReceiver.keySet()));
         }
         if (!ordinaryTagsReceiver.isEmpty()) {
             preprocessors.add(new FilterImpl(ordinaryTagsReceiver));
-            context.msgList.add("使用过滤型的tags:" + ordinaryTagsReceiver.keySet());
+            context.diagnostics.addFilteredTags(new ArrayList<>(ordinaryTagsReceiver.keySet()));
         }
     }
 

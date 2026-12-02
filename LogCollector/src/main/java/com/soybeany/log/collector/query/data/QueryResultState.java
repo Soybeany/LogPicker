@@ -30,9 +30,7 @@ public class QueryResultState implements Serializable {
     public List<LogPack> unusedFilteredResults = new LinkedList<>();
     public Set<String> returnedUidSet = new HashSet<>();
     public Map<String, LogPack> uidTempMap = new HashMap<>();
-    public List<String> queryMessages = new LinkedList<>();
 
-    public List<String> pageMessages = new LinkedList<>();
     public Integer pageSize;
 
 }

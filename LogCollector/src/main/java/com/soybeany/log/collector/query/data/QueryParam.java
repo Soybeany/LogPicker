@@ -21,6 +21,16 @@ public class QueryParam {
     private static final String P_KEY_LOG_FILES = "logFiles";
     private static final String P_KEY_UID_LIST = "uidList";
     private static final String P_KEY_SYNC_SCAN = "syncScan";
+    /**
+     * 固定入参：由本类直接消费
+     */
+    private static final Set<String> FIXED_KEYS = new HashSet<>(Arrays.asList(
+            P_KEY_FROM_TIME, P_KEY_TO_TIME, P_KEY_COUNT_LIMIT, P_KEY_LOG_FILES, P_KEY_UID_LIST,
+            P_KEY_SYNC_SCAN, Constants.PARAM_RESULT_ID));
+    /**
+     * 动态入参前缀：由标签/过滤/导出器模块消费
+     */
+    private static final Set<String> KV_PREFIXES = new HashSet<>(Arrays.asList("tag", "filter", "exporter"));
 
     private final Map<String, Map<String, String[]>> params = new HashMap<>();
     private final Map<String, String[]> requestParams = new LinkedHashMap<>();
@@ -116,7 +126,25 @@ public class QueryParam {
                 + ", countLimit=" + countLimit
                 + ", uidCount=" + uidSet.size()
                 + ", syncScan=" + syncScan
-                + ", logFileCount=" + fileParam.getLogFiles().size() + "}";
+                + ", logFiles=" + fileParam.getLogFiles().size() + "}";
+    }
+
+    /**
+     * 收集本次请求中未被任何处理模块消费的参数，供诊断输出提示用户参数拼写有误
+     */
+    public List<String> collectUnrecognizedParams() {
+        List<String> result = new ArrayList<>();
+        requestParams.forEach((key, values) -> {
+            if (FIXED_KEYS.contains(key)) {
+                return;
+            }
+            int border = key.indexOf('-');
+            if (border > 0 && KV_PREFIXES.contains(key.substring(0, border))) {
+                return;
+            }
+            result.add(key + "=" + String.join(",", values));
+        });
+        return result;
     }
 
     public Map<String, String[]> getParams(String prefix) {

@@ -61,11 +61,6 @@ public class QueryContext {
      */
     public final Map<String, LogPack> uidTempMap = new HashMap<>();
 
-    /**
-     * 查询过程中的一些信息（包括续查均显示）
-     */
-    public final List<String> msgList = new LinkedList<>();
-
     public QueryContext(QueryParam queryParam) {
         this(queryParam, new QueryDiagnostics());
     }

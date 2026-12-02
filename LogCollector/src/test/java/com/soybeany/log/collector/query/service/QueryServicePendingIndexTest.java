@@ -83,7 +83,8 @@ class QueryServicePendingIndexTest {
         service = newService(Arrays.asList(history));
         // 首次查询：无磁盘索引，应由请求线程登记到后台补建队列而非实时扫描
         String first = query();
-        assertTrue(first.contains("后台补建队列"), "首次查询应提示已加入后台补建队列:" + first);
+        // JSON导出会转义“=”，此处只按中文片段断言
+        assertTrue(first.contains("后台补建"), "首次查询应提示已加入后台补建队列:" + first);
         assertFalse(metaOf(history).isFile(), "查询路径不应实时建索引");
 
         // 后台刷新消费队列
@@ -91,7 +92,7 @@ class QueryServicePendingIndexTest {
         assertTrue(metaOf(history).isFile(), "下一轮刷新应为队列中的文件建索引");
 
         String second = query();
-        assertFalse(second.contains("尚无有效磁盘索引"), "补建后查询应命中磁盘索引:" + second);
+        assertFalse(second.contains("无可用索引"), "补建后查询应命中磁盘索引:" + second);
     }
 
     @Test
@@ -108,21 +109,25 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("请求参数:{countLimit=5, fromTime=2026-11-11 16:00:00, syncScan=false, "
+        assertTrue(result.contains("[前] 参数-请求:{countLimit=5, fromTime=2026-11-11 16:00:00, syncScan=false, "
                         + "tags-url=/test,/demo, toTime=2026-11-11 16:01:00, uidList=u1}"),
-                "应在查询结果中显示按key排序的原始请求参数:" + result);
-        assertTrue(result.contains("生效参数:{fromTime=2026-11-11 16:00:00, toTime=2026-11-11 16:01:00, "
-                        + "countLimit=5, uidCount=1, syncScan=false, logFileCount=0}"),
+                "应完整回显按key排序的原始请求参数:" + result);
+        assertTrue(result.contains("[前] 参数-生效:{fromTime=2026-11-11 16:00:00, toTime=2026-11-11 16:01:00, "
+                        + "countLimit=5, uidCount=1, syncScan=false, logFiles=0}"),
                 "应显示默认值补齐后的生效参数:" + result);
-        assertTrue(result.contains("查询概况:{选中文件=1, 未匹配文件=0, 可查范围文件=0, 索引命中=0, "
-                        + "索引缺失=1, 后台补建=1, 同步补扫=0, 索引异常=0}"),
+        assertTrue(result.contains("[前] 文件:{选中=1, 未匹配=0, 可查范围=0}"),
+                "应统计选中与可查范围文件:" + result);
+        assertTrue(result.contains("[前] 索引:{命中=0, 缺失=1, 后台补建=1, 同步补扫=0, 异常=0}"),
                 "应显示索引命中、缺失和补建统计:" + result);
-        assertTrue(result.contains("异常文件:{“" + history.getAbsolutePath() + "”=索引尚无时间数据}"),
-                "应汇总无时间数据的异常文件:" + result);
-        assertTrue(result.contains("阶段耗时:{文件发现="), "应显示分阶段耗时:" + result);
-        assertTrue(result.contains("读取统计:{加载日志包=0, 过滤检查=0, 过滤掉=0}"),
+        assertTrue(result.contains("[中] 读取:{加载包=0, 查询字节=0B, 过滤检查=0, 过滤掉=0}"),
                 "应显示本页读取与过滤统计:" + result);
-        assertTrue(result.contains("截断详情:{原因=候选数据已穷尽"), "应显示截断原因:" + result);
+        assertTrue(result.contains("[后] 结论:{判定=无可用索引，未执行搜索}"),
+                "无索引导致的空结果应给出明确判定:" + result);
+        assertTrue(result.contains("[后] 耗时:{总="), "应显示总耗时:" + result);
+        assertTrue(result.contains("[异常] 参数:{未识别=tags-url=/test,/demo"),
+                "未识别的参数前缀应单独提示:" + result);
+        assertTrue(result.contains("[异常] 索引:{文件=“" + history.getAbsolutePath() + "”, 问题=无可用索引"),
+                "应汇总无可用索引的文件:" + result);
     }
 
     @Test
@@ -138,10 +143,11 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("查询概况:{选中文件=2, 未匹配文件=0, 可查范围文件=1, 索引命中=0, "
-                        + "索引缺失=2, 后台补建=0, 同步补扫=1, 索引异常=0}"),
-                "应统计空文件、同步补建和最终可查范围:" + result);
-        assertTrue(result.contains("异常文件:{“" + empty.getAbsolutePath() + "”=空文件}"),
+        assertTrue(result.contains("[前] 文件:{选中=2, 未匹配=0, 可查范围=1}"),
+                "应统计空文件未进入可查范围:" + result);
+        assertTrue(result.contains("[前] 索引:{命中=1, 缺失=0, 后台补建=0, 同步补扫=1, 异常=0}"),
+                "同步补扫成功不应被计为索引缺失:" + result);
+        assertTrue(result.contains("[异常] 文件:{文件=“" + empty.getAbsolutePath() + "”, 问题=空文件(0B)"),
                 "应明确列出被跳过的空文件:" + result);
         assertTrue(metaOf(good).isFile(), "syncScan=true 应为正常文件同步建立磁盘索引");
         String content = service.simpleQueryWithMultiValueParam(param, new DirectReadLogExporter());
@@ -164,9 +170,10 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("截断详情:{原因=已达结果上限且仍有候选数据, 本页结果=1, 结果上限=1, "
-                        + "有下一页=true"), "达到上限且仍有数据时应显示可续查:" + result);
-        assertTrue(result.contains("未完成临时记录=2"), "应显示剩余未完成临时记录:" + result);
+        assertTrue(result.contains("[后] 结果:{本页=1, 上限=1, 下一页=true}"), "达到上限且仍有数据时应显示可续查:" + result);
+        assertTrue(result.contains("[后] 结论:{判定=已达结果上限且仍有候选数据(可用 nextResultId 续查)}"),
+                "达到上限时结论应指向续查:" + result);
+        assertTrue(result.contains("临时记录=2"), "应显示剩余未完成临时记录:" + result);
     }
 
     @Test
@@ -430,7 +437,7 @@ class QueryServicePendingIndexTest {
 
         String first = query(range);
         assertTrue(first.contains(history.getName()), "首次查询应发现当天文件名不存在的多日文件:" + first);
-        assertTrue(first.contains("后台补建队列"), "首次查询应登记补建:" + first);
+        assertTrue(first.contains("后台补建"), "首次查询应登记补建:" + first);
         assertFalse(metaOf(history).isFile());
 
         service.refreshIndexes(range);
@@ -439,7 +446,7 @@ class QueryServicePendingIndexTest {
         String second = query(range);
         assertTrue(second.contains("u26"), "刷新后应查询到中间日期的日志:" + second);
         assertTrue(second.contains("multi-day-content"), "应返回多日文件中的目标正文:" + second);
-        assertFalse(second.contains("尚无有效磁盘索引"), "补建后应命中磁盘索引:" + second);
+        assertFalse(second.contains("无可用索引"), "补建后应命中磁盘索引:" + second);
     }
 
     @Test
@@ -457,9 +464,11 @@ class QueryServicePendingIndexTest {
 
         String result = queryMessages(param);
 
-        assertTrue(result.contains("未匹配文件=2"), "应统计缺失日志文件的天数:" + result);
-        assertTrue(result.contains("2026-11-26: app.log.2026-11-26.log / app.log.2026-11-26.log.zip"), result);
-        assertTrue(result.contains("2026-11-27: app.log.2026-11-27.log / app.log.2026-11-27.log.zip"), result);
+        assertTrue(result.contains("[前] 文件:{选中=0, 未匹配=2, 可查范围=0}"), "应统计缺失日志文件的天数:" + result);
+        assertTrue(result.contains("[异常] 文件:{问题=无匹配的日志文件, 说明=2026-11-26: "
+                + "app.log.2026-11-26.log / app.log.2026-11-26.log.zip}"), result);
+        assertTrue(result.contains("[异常] 文件:{问题=无匹配的日志文件, 说明=2026-11-27: "
+                + "app.log.2026-11-27.log / app.log.2026-11-27.log.zip}"), result);
     }
 
     // ********************内部工具********************
